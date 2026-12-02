@@ -27,6 +27,11 @@ import {
 } from "../shared/constants.ts";
 import { brokerUrl } from "../shared/broker-url.ts";
 import { spawnBrokerDaemon } from "../shared/broker-daemon.ts";
+import {
+  loadAgentTemplates,
+  resolveAgentConfigFromTemplate,
+  type AgentConfigInput,
+} from "../shared/templates.ts";
 
 import { detectAgent, launchAgent, relaunchIntoSlot, announceNewMember, buildTeamContext, ENRICHED_PATH } from "./launcher.ts";
 import { getGuide, formatTopicList, type GuideTopic } from "./guide.ts";
@@ -457,14 +462,15 @@ Each agent receives role-specific best practices, tool discovery hints, and comp
             items: {
               type: "object",
               properties: {
-                agent_type: { type: "string", enum: [...LAUNCHABLE_AGENT_TYPES], description: "Agent CLI: claude (Claude Code), codex (Codex CLI), antigravity (Antigravity CLI, `agy`) or gemini (legacy Gemini CLI — paid API key or enterprise access only)." },
-                name: { type: "string", description: "Display name for the agent, e.g., 'Alice' or 'Backend Engineer'" },
-                role: { type: "string", description: "Core role: 'Software Engineer', 'UI/UX Designer', 'QA Engineer', 'Code Reviewer'. Prefix with platform for specificity: 'Android Software Engineer', 'Web QA Engineer'." },
-                role_description: { type: "string", description: "Detailed role brief including platform (web/android/ios/cli/api), framework/stack, specific expertise, constraints, and acceptance criteria. The richer this is, the better the agent performs." },
+                template_id: { type: "string", description: "Optional specialist template ID from list_agent_templates. Supplies default agent_type, name, role, role_description, rules, tool_docs, and file_ownership (any explicitly provided fields override or extend the template)." },
+                agent_type: { type: "string", enum: [...LAUNCHABLE_AGENT_TYPES], description: "Agent CLI: claude (Claude Code), codex (Codex CLI), antigravity (Antigravity CLI, `agy`) or gemini (legacy Gemini CLI — paid API key or enterprise access only). Required unless template_id is set." },
+                name: { type: "string", description: "Display name for the agent, e.g., 'Alice' or 'Backend Engineer'. Required unless template_id is set." },
+                role: { type: "string", description: "Core role: 'Software Engineer', 'UI/UX Designer', 'QA Engineer', 'Code Reviewer'. Prefix with platform for specificity. Required unless template_id is set." },
+                role_description: { type: "string", description: "Detailed role brief including platform, framework/stack, expertise, constraints. Required unless template_id is set; when template_id is set, appended as task-specific context." },
                 initial_task: { type: "string", description: "Specific task with acceptance criteria. Include what 'done' looks like, files to modify, APIs to use, and verification steps." },
                 file_ownership: { type: "array", items: { type: "string" }, description: "Glob patterns for files this agent owns exclusively, e.g., 'src/auth/**'" },
               },
-              required: ["agent_type", "name", "role", "role_description", "initial_task"],
+              required: ["initial_task"],
             },
           },
           plan: {
@@ -521,20 +527,32 @@ Each agent receives role-specific best practices, tool discovery hints, and comp
       },
     },
     {
+      name: "list_agent_templates",
+      description: "List reusable specialist agent templates configured in the web dashboard (~/.multiagents/agent-templates.json and optional <project>/.multiagents/agent-templates.json). Call this before create_team or add_agent when the user asks to pick specialists from templates, then pass the chosen template_id.",
+      inputSchema: {
+        type: "object" as const,
+        properties: {
+          project_dir: { type: "string", description: "Optional project directory to include project-scoped templates." },
+          tag: { type: "string", description: "Optional tag filter (case-insensitive)." },
+        },
+      },
+    },
+    {
       name: "add_agent",
-      description: "Spawn and add a new agent to an existing multiagents session. The agent auto-connects to the broker, receives team context, and gets role-specific best practices injected automatically based on role name and description.",
+      description: "Spawn and add a new agent to an existing multiagents session. Supports template_id from list_agent_templates to reuse saved specialist personas, rules, and tool guides.",
       inputSchema: {
         type: "object" as const,
         properties: {
           session_id: { type: "string" },
+          template_id: { type: "string", description: "Optional specialist template ID from list_agent_templates." },
           agent_type: { type: "string", enum: [...LAUNCHABLE_AGENT_TYPES] },
-          name: { type: "string", description: "Display name for the agent" },
-          role: { type: "string", description: "Core role: 'Software Engineer', 'UI/UX Designer', 'QA Engineer', 'Code Reviewer'. Prefix with platform for specificity." },
-          role_description: { type: "string", description: "Detailed role brief including platform, framework, expertise, constraints. The richer this is, the better the agent performs." },
+          name: { type: "string", description: "Display name for the agent (defaults to template name when template_id is set)" },
+          role: { type: "string", description: "Core role (defaults to template role when template_id is set)" },
+          role_description: { type: "string", description: "Detailed role brief (appended as task-specific context when template_id is set)" },
           initial_task: { type: "string", description: "Specific task with acceptance criteria. Include what 'done' looks like." },
           file_ownership: { type: "array", items: { type: "string" }, description: "Glob patterns for files this agent owns exclusively" },
         },
-        required: ["session_id", "agent_type", "name", "role", "role_description", "initial_task"],
+        required: ["session_id", "initial_task"],
       },
     },
     {
@@ -692,14 +710,69 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   try {
     switch (name) {
+      // ---- list_agent_templates ----
+      case "list_agent_templates": {
+        const { project_dir, tag } = (args ?? {}) as { project_dir?: string; tag?: string };
+        let templates = loadAgentTemplates({ projectDir: project_dir });
+        if (tag?.trim()) {
+          const needle = tag.trim().toLowerCase();
+          templates = templates.filter((t) => (t.tags ?? []).some((x) => x.toLowerCase() === needle));
+        }
+        if (templates.length === 0) {
+          return {
+            content: [{
+              type: "text",
+              text: "No specialist agent templates found. Create templates in the Web Dashboard (Templates tab) or in ~/.multiagents/agent-templates.json.",
+            }],
+          };
+        }
+        const lines = templates.map((t) => {
+          const parts = [
+            `- ${t.id} | ${t.name} [${t.agent_type}] (${t.role}) [${t.scope}]`,
+            `  Brief: ${t.role_description}`,
+          ];
+          if (t.rules?.length) parts.push(`  Rules (${t.rules.length}): ${t.rules.join(" / ")}`);
+          if (t.tool_docs?.length) parts.push(`  Tool docs: ${t.tool_docs.join(", ")}`);
+          if (t.default_file_ownership?.length) parts.push(`  Default ownership: ${t.default_file_ownership.join(", ")}`);
+          if (t.tags?.length) parts.push(`  Tags: ${t.tags.join(", ")}`);
+          return parts.join("\n");
+        });
+        return {
+          content: [{
+            type: "text",
+            text: [
+              `Available agent templates (${templates.length}):`,
+              "",
+              ...lines,
+              "",
+              "Use template_id in create_team or add_agent (supplying initial_task and any optional overrides).",
+            ].join("\n"),
+          }],
+        };
+      }
+
       // ---- create_team ----
       case "create_team": {
-        const { project_dir, session_name, agents, plan: planItems } = args as {
+        const { project_dir, session_name, agents: rawAgents, plan: planItems } = args as {
           project_dir: string;
           session_name: string;
-          agents: AgentLaunchConfig[];
+          agents: AgentConfigInput[];
           plan?: { label: string; agent_name?: string }[];
         };
+
+        let agents: AgentLaunchConfig[];
+        try {
+          agents = rawAgents.map((entry) =>
+            resolveAgentConfigFromTemplate(entry, { projectDir: project_dir }),
+          );
+        } catch (err) {
+          return {
+            content: [{
+              type: "text",
+              text: `Invalid agent configuration: ${err instanceof Error ? err.message : String(err)}`,
+            }],
+          };
+        }
 
         // Detect available agents — check ALL before failing, report what IS available
         const unavailable: { name: string; type: string }[] = [];
@@ -954,44 +1027,38 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       // ---- add_agent ----
       case "add_agent": {
-        const { session_id, agent_type, name: agentName, role, role_description, initial_task, file_ownership } = args as {
-          session_id: string;
-          agent_type: LaunchableAgentType;
-          name: string;
-          role: string;
-          role_description: string;
-          initial_task: string;
-          file_ownership?: string[];
-        };
+        const raw = args as AgentConfigInput & { session_id: string };
+        const session = await brokerClient.getSession(raw.session_id);
+        let config: AgentLaunchConfig;
+        try {
+          config = resolveAgentConfigFromTemplate(raw, { projectDir: session.project_dir });
+        } catch (err) {
+          return {
+            content: [{
+              type: "text",
+              text: `Error: ${err instanceof Error ? err.message : String(err)}`,
+            }],
+          };
+        }
 
-        const detection = await detectAgent(agent_type);
+        const detection = await detectAgent(config.agent_type);
         if (!detection.available) {
-          return { content: [{ type: "text", text: `Error: ${agent_type} CLI not found.` }] };
+          return { content: [{ type: "text", text: `Error: ${config.agent_type} CLI not found.` }] };
         }
 
-        const session = await brokerClient.getSession(session_id);
-        const config: AgentLaunchConfig = {
-          agent_type,
-          name: agentName,
-          role,
-          role_description,
-          initial_task,
-          file_ownership,
-        };
-
-        const result = await launchAgent(session_id, session.project_dir, config, brokerClient);
-        if (!activeSessions.has(session_id)) {
-          activeSessions.set(session_id, { projectDir: session.project_dir });
+        const result = await launchAgent(raw.session_id, session.project_dir, config, brokerClient);
+        if (!activeSessions.has(raw.session_id)) {
+          activeSessions.set(raw.session_id, { projectDir: session.project_dir });
         }
-        trackLaunch(session_id, result.slotId, result, brokerClient);
+        trackLaunch(raw.session_id, result.slotId, result, brokerClient);
 
         const slot = await brokerClient.getSlot(result.slotId);
-        await announceNewMember(session_id, slot, config, brokerClient);
+        await announceNewMember(raw.session_id, slot, config, brokerClient);
 
         return {
           content: [{
             type: "text",
-            text: `Added ${agentName} (${agent_type}) as ${role} in slot ${result.slotId} (PID ${result.pid}).`,
+            text: `Added ${config.name} (${config.agent_type}) as ${config.role} in slot ${result.slotId} (PID ${result.pid}).`,
           }],
         };
       }

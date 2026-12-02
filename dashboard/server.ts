@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { BrokerClient } from "../shared/broker-client.ts";
 import { DASHBOARD_REFRESH } from "../shared/constants.ts";
 import { resolveBrokerPort, brokerUrl } from "../shared/broker-url.ts";
+import { deleteAgentTemplate, loadAgentTemplates, upsertAgentTemplate, type TemplateUpsertInput } from "../shared/templates.ts";
 import type { Session, Slot, Peer, Message, GuardrailState, FileLock, FileOwnership } from "../shared/types.ts";
 import type { PlanState } from "../shared/broker-client.ts";
 
@@ -283,6 +284,50 @@ const server = Bun.serve({
         return Response.json(result);
       } catch (e) {
         return Response.json({ error: String(e) }, { status: 500 });
+      }
+    }
+
+    // API: agent templates (list / create / update / delete)
+    const templateProjectDir = currentState?.session?.project_dir ?? undefined;
+    if (url.pathname === "/api/templates" && req.method === "GET") {
+      return Response.json({ templates: loadAgentTemplates({ projectDir: templateProjectDir }) });
+    }
+    if (url.pathname === "/api/templates" && req.method === "POST") {
+      try {
+        const body = await req.json() as TemplateUpsertInput;
+        const template = upsertAgentTemplate(body);
+        return Response.json(
+          { ok: true, template, templates: loadAgentTemplates({ projectDir: templateProjectDir }) },
+          { status: 201 },
+        );
+      } catch (e) {
+        return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 400 });
+      }
+    }
+    if (url.pathname.startsWith("/api/templates/")) {
+      const id = decodeURIComponent(url.pathname.slice("/api/templates/".length));
+      if (req.method === "PUT") {
+        try {
+          const body = await req.json() as TemplateUpsertInput;
+          const template = upsertAgentTemplate({ ...body, id });
+          return Response.json({
+            ok: true,
+            template,
+            templates: loadAgentTemplates({ projectDir: templateProjectDir }),
+          });
+        } catch (e) {
+          return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 400 });
+        }
+      }
+      if (req.method === "DELETE") {
+        const deleted = deleteAgentTemplate(id);
+        if (!deleted) {
+          return Response.json({ error: `Template "${id}" not found in global store` }, { status: 404 });
+        }
+        return Response.json({
+          ok: true,
+          templates: loadAgentTemplates({ projectDir: templateProjectDir }),
+        });
       }
     }
 

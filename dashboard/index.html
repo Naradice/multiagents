@@ -297,10 +297,100 @@
     ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
     ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
 
+    /* --- Templates --- */
+    .templates-layout {
+      display: grid;
+      grid-template-columns: minmax(300px, 1.15fr) minmax(320px, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    .tpl-toolbar {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .tpl-input, .tpl-select, .tpl-textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-family: inherit;
+      font-size: 13px;
+    }
+    .tpl-textarea { resize: vertical; min-height: 70px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .tpl-input:focus, .tpl-select:focus, .tpl-textarea:focus { outline: none; border-color: var(--accent); }
+    .tpl-search { flex: 1; min-width: 160px; }
+    .tpl-btn {
+      background: var(--surface2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .tpl-btn:hover { border-color: var(--accent); color: var(--accent); }
+    .tpl-btn.primary { background: rgba(88, 166, 255, 0.16); border-color: var(--accent); color: var(--accent); }
+    .tpl-btn.primary:hover { background: rgba(88, 166, 255, 0.28); }
+    .tpl-btn.danger:hover { border-color: var(--red); color: var(--red); }
+    .tpl-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .tpl-list { display: flex; flex-direction: column; gap: 10px; }
+    .tpl-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }
+    .tpl-card.selected { border-color: var(--accent); }
+    .tpl-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .tpl-card-title { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+    .tpl-card-id { font-family: monospace; font-size: 11px; color: var(--text-dim); }
+    .tpl-meta { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; align-items: center; }
+    .tpl-pill {
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 10px;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      color: var(--text-dim);
+    }
+    .tpl-pill.cli { color: var(--cyan); border-color: rgba(57, 210, 192, 0.4); }
+    .tpl-pill.scope { color: var(--purple); border-color: rgba(188, 140, 255, 0.4); }
+    .tpl-desc { font-size: 12px; color: var(--text-dim); white-space: pre-wrap; margin-bottom: 8px; max-height: 80px; overflow: hidden; }
+    .tpl-sublist { font-size: 11px; color: var(--text-dim); margin: 4px 0 8px 16px; }
+    .tpl-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .tpl-form-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+    }
+    .tpl-form-title { font-weight: 600; font-size: 14px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; }
+    .tpl-field { margin-bottom: 10px; }
+    .tpl-field label { display: block; font-size: 12px; color: var(--text-dim); margin-bottom: 4px; }
+    .tpl-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .tpl-status { font-size: 12px; margin-top: 8px; min-height: 18px; }
+    .tpl-status.ok { color: var(--green); }
+    .tpl-status.err { color: var(--red); }
+
     /* --- Mobile --- */
     @media (max-width: 768px) {
       .agents-grid { grid-template-columns: 1fr; }
       .stats-grid { grid-template-columns: repeat(2, 1fr); }
+      .templates-layout { grid-template-columns: 1fr; }
+      .tpl-row { grid-template-columns: 1fr; }
       .header { flex-wrap: wrap; }
       .msg-from { min-width: 60px; }
     }
@@ -331,6 +421,7 @@
       <div class="tab" data-tab="knowledge">Knowledge <span class="tab-badge" id="badge-knowledge">0</span></div>
       <div class="tab" data-tab="files">Files <span class="tab-badge" id="badge-files">0</span></div>
       <div class="tab" data-tab="stats">Stats <span class="tab-badge" id="badge-stats"></span></div>
+      <div class="tab" data-tab="templates">Templates <span class="tab-badge" id="badge-templates">0</span></div>
     </div>
 
     <!-- Tab panels -->
@@ -341,6 +432,7 @@
       <div id="panel-knowledge" class="hidden"></div>
       <div id="panel-files" class="hidden"></div>
       <div id="panel-stats" class="hidden"></div>
+      <div id="panel-templates" class="hidden"></div>
     </div>
   </div>
 
@@ -410,9 +502,11 @@
       showPanel(activeTab);
     });
 
-    // Keyboard shortcuts
+    // Keyboard shortcuts (ignore while typing in inputs/textareas)
     document.addEventListener("keydown", (e) => {
-      const tabs = ["agents", "messages", "plan", "knowledge", "files", "stats"];
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable) return;
+      const tabs = ["agents", "messages", "plan", "knowledge", "files", "stats", "templates"];
       const num = parseInt(e.key);
       if (num >= 1 && num <= tabs.length) {
         activeTab = tabs[num - 1];
@@ -426,6 +520,10 @@
       document.querySelectorAll("[id^='panel-']").forEach(p => p.classList.add("hidden"));
       const panel = document.getElementById(`panel-${tab}`);
       if (panel) panel.classList.remove("hidden");
+      if (tab === "templates") {
+        loadTemplates();
+        return;
+      }
       if (state) render();
     }
 
@@ -443,6 +541,7 @@
         case "knowledge": renderKnowledge(); break;
         case "files": renderFiles(); break;
         case "stats": renderStats(); break;
+        case "templates": break;
       }
     }
 
@@ -918,8 +1017,302 @@
       if (e.key === "Escape") closePicker();
     });
 
+    // --- Templates Management ---
+    let templates = [];
+    let templateFilter = "";
+    let selectedTemplateIds = new Set();
+    let editingTemplateId = null;
+    let templateStatus = { text: "", ok: true };
+
+    async function loadTemplates() {
+      try {
+        const res = await fetch("/api/templates");
+        if (res.ok) {
+          const data = await res.json();
+          templates = Array.isArray(data.templates) ? data.templates : [];
+        }
+      } catch {}
+      document.getElementById("badge-templates").textContent = String(templates.length);
+      if (activeTab === "templates") renderTemplates();
+    }
+
+    function parseLines(text) {
+      return String(text || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+    }
+
+    function parseTags(text) {
+      return String(text || "").split(",").map(s => s.trim()).filter(Boolean);
+    }
+
+    function buildTeamPromptForTemplates(ids) {
+      const idList = ids.map(id => `\`${id}\``).join(", ");
+      return `multiagents の list_agent_templates を確認し、テンプレート ${idList} を使って（template_id を指定して）チームを作成してください。`;
+    }
+
+    async function copyToClipboard(text, label) {
+      try {
+        await navigator.clipboard.writeText(text);
+        templateStatus = { text: `Copied: ${label}`, ok: true };
+      } catch {
+        templateStatus = { text: text, ok: true };
+      }
+      renderTemplates();
+    }
+
+    function renderTemplates() {
+      const panel = document.getElementById("panel-templates");
+      const q = templateFilter.trim().toLowerCase();
+      const visible = templates.filter(t => {
+        if (!q) return true;
+        const hay = [t.id, t.name, t.role, t.agent_type, t.role_description, ...(t.tags || [])].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+
+      const editing = editingTemplateId ? templates.find(t => t.id === editingTemplateId) : null;
+      const selectedValid = [...selectedTemplateIds].filter(id => templates.some(t => t.id === id));
+
+      const cardsHtml = visible.length === 0
+        ? `<div class="empty">No agent templates yet. Create a specialist template on the right — Claude can then discover and pick it via <code>list_agent_templates</code>.</div>`
+        : visible.map(t => {
+            const checked = selectedTemplateIds.has(t.id) ? "checked" : "";
+            const isSelected = selectedTemplateIds.has(t.id) ? " selected" : "";
+            const rulesHtml = (t.rules && t.rules.length)
+              ? `<ul class="tpl-sublist">${t.rules.slice(0, 3).map(r => `<li>${esc(r)}</li>`).join("")}${t.rules.length > 3 ? `<li>+${t.rules.length - 3} more rules</li>` : ""}</ul>`
+              : "";
+            const docsHtml = (t.tool_docs && t.tool_docs.length)
+              ? `<div style="font-size:11px;color:var(--text-dim);margin-bottom:8px">Docs: ${t.tool_docs.map(d => `<code>${esc(d)}</code>`).join(", ")}</div>`
+              : "";
+            const tagsHtml = (t.tags || []).map(tag => `<span class="tpl-pill">#${esc(tag)}</span>`).join("");
+            const deleteDisabled = t.scope === "project" ? "disabled title='Project-scoped template (.multiagents/agent-templates.json)'" : "";
+            return `<div class="tpl-card${isSelected}">
+              <div class="tpl-card-head">
+                <label class="tpl-card-title" style="cursor:pointer">
+                  <input type="checkbox" data-tpl-select="${esc(t.id)}" ${checked} />
+                  <span>${esc(t.name)}</span>
+                </label>
+                <span class="tpl-card-id">${esc(t.id)}</span>
+              </div>
+              <div class="tpl-meta">
+                <span class="tpl-pill cli">${esc(t.agent_type)}</span>
+                <span class="tpl-pill">${esc(t.role)}</span>
+                <span class="tpl-pill scope">${esc(t.scope || "global")}</span>
+                ${tagsHtml}
+              </div>
+              <div class="tpl-desc">${esc(t.role_description)}</div>
+              ${rulesHtml}
+              ${docsHtml}
+              <div class="tpl-actions">
+                <button class="tpl-btn" data-tpl-edit="${esc(t.id)}">Edit</button>
+                <button class="tpl-btn" data-tpl-dup="${esc(t.id)}">Duplicate</button>
+                <button class="tpl-btn" data-tpl-copy="${esc(t.id)}">Copy Prompt</button>
+                <button class="tpl-btn danger" data-tpl-del="${esc(t.id)}" ${deleteDisabled}>Delete</button>
+              </div>
+            </div>`;
+          }).join("");
+
+      panel.innerHTML = `
+        <div class="templates-layout">
+          <div>
+            <div class="tpl-toolbar">
+              <input id="tpl-search" class="tpl-input tpl-search" type="text" placeholder="Filter templates by name, role, tag..." value="${esc(templateFilter)}" />
+              <button id="tpl-copy-selected" class="tpl-btn primary" ${selectedValid.length ? "" : "disabled"}>Copy Team Prompt (${selectedValid.length})</button>
+              <button id="tpl-new" class="tpl-btn">+ New</button>
+            </div>
+            <div class="tpl-list">${cardsHtml}</div>
+          </div>
+
+          <div class="tpl-form-card">
+            <div class="tpl-form-title">
+              <span>${editing ? `Edit Template: ${esc(editing.id)}` : "New Specialist Template"}</span>
+              ${editing ? `<button id="tpl-cancel-edit" class="tpl-btn">Cancel</button>` : ""}
+            </div>
+            <form id="tpl-form">
+              <div class="tpl-row">
+                <div class="tpl-field">
+                  <label for="tpl-name">Display Name *</label>
+                  <input id="tpl-name" class="tpl-input" required placeholder="e.g. Browser QA" value="${esc(editing?.name || "")}" />
+                </div>
+                <div class="tpl-field">
+                  <label for="tpl-id">Template ID (slug, auto if blank)</label>
+                  <input id="tpl-id" class="tpl-input" placeholder="e.g. browser-qa" value="${esc(editing?.id || "")}" ${editing ? "readonly" : ""} />
+                </div>
+              </div>
+              <div class="tpl-row">
+                <div class="tpl-field">
+                  <label for="tpl-cli">Default CLI *</label>
+                  <select id="tpl-cli" class="tpl-select">
+                    ${["claude", "codex", "antigravity", "gemini"].map(c =>
+                      `<option value="${c}" ${(editing?.agent_type || "claude") === c ? "selected" : ""}>${c}</option>`
+                    ).join("")}
+                  </select>
+                </div>
+                <div class="tpl-field">
+                  <label for="tpl-role">Role *</label>
+                  <input id="tpl-role" class="tpl-input" required placeholder="e.g. QA Engineer" value="${esc(editing?.role || "")}" />
+                </div>
+              </div>
+              <div class="tpl-field">
+                <label for="tpl-desc">Specialist Role Description *</label>
+                <textarea id="tpl-desc" class="tpl-textarea" required placeholder="Expertise, responsibilities, and approach...">${esc(editing?.role_description || "")}</textarea>
+              </div>
+              <div class="tpl-field">
+                <label for="tpl-rules">Mandatory Rules (one per line)</label>
+                <textarea id="tpl-rules" class="tpl-textarea" placeholder="Do not edit production code&#10;Attach screenshot evidence to every bug report">${esc((editing?.rules || []).join("\n"))}</textarea>
+              </div>
+              <div class="tpl-field">
+                <label for="tpl-docs">Tool Docs / Skill Paths to Read (one per line)</label>
+                <textarea id="tpl-docs" class="tpl-textarea" style="min-height:52px" placeholder="C:\\AIWS\\tools\\browser-cli\\README.md">${esc((editing?.tool_docs || []).join("\n"))}</textarea>
+              </div>
+              <div class="tpl-row">
+                <div class="tpl-field">
+                  <label for="tpl-own">Default File Ownership Globs (one per line)</label>
+                  <textarea id="tpl-own" class="tpl-textarea" style="min-height:52px" placeholder="tests/**">${esc((editing?.default_file_ownership || []).join("\n"))}</textarea>
+                </div>
+                <div class="tpl-field">
+                  <label for="tpl-tags">Tags (comma-separated)</label>
+                  <input id="tpl-tags" class="tpl-input" placeholder="qa, browser, ui" value="${esc((editing?.tags || []).join(", "))}" />
+                </div>
+              </div>
+              <div class="tpl-actions">
+                <button type="submit" class="tpl-btn primary">${editing ? "Update Template" : "Save Template"}</button>
+                <button type="button" id="tpl-reset" class="tpl-btn">Reset</button>
+              </div>
+              <div class="tpl-status ${templateStatus.ok ? "ok" : "err"}">${esc(templateStatus.text)}</div>
+            </form>
+          </div>
+        </div>
+      `;
+
+      document.getElementById("tpl-search")?.addEventListener("input", (e) => {
+        templateFilter = e.target.value;
+        renderTemplates();
+        const inp = document.getElementById("tpl-search");
+        if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+      });
+
+      document.getElementById("tpl-new")?.addEventListener("click", () => {
+        editingTemplateId = null;
+        templateStatus = { text: "", ok: true };
+        renderTemplates();
+      });
+
+      document.getElementById("tpl-cancel-edit")?.addEventListener("click", () => {
+        editingTemplateId = null;
+        templateStatus = { text: "", ok: true };
+        renderTemplates();
+      });
+
+      document.getElementById("tpl-reset")?.addEventListener("click", () => {
+        editingTemplateId = null;
+        templateStatus = { text: "", ok: true };
+        renderTemplates();
+      });
+
+      document.getElementById("tpl-copy-selected")?.addEventListener("click", () => {
+        const ids = [...selectedTemplateIds].filter(id => templates.some(t => t.id === id));
+        if (ids.length) copyToClipboard(buildTeamPromptForTemplates(ids), `${ids.length} template(s)`);
+      });
+
+      panel.querySelectorAll("[data-tpl-select]").forEach(el => {
+        el.addEventListener("change", (e) => {
+          const id = e.target.dataset.tplSelect;
+          if (e.target.checked) selectedTemplateIds.add(id);
+          else selectedTemplateIds.delete(id);
+          renderTemplates();
+        });
+      });
+
+      panel.querySelectorAll("[data-tpl-edit]").forEach(el => {
+        el.addEventListener("click", () => {
+          editingTemplateId = el.dataset.tplEdit;
+          templateStatus = { text: "", ok: true };
+          renderTemplates();
+        });
+      });
+
+      panel.querySelectorAll("[data-tpl-dup]").forEach(el => {
+        el.addEventListener("click", () => {
+          const src = templates.find(t => t.id === el.dataset.tplDup);
+          if (!src) return;
+          editingTemplateId = null;
+          renderTemplates();
+          document.getElementById("tpl-name").value = `${src.name} Copy`;
+          document.getElementById("tpl-id").value = `${src.id}-copy`;
+          document.getElementById("tpl-cli").value = src.agent_type;
+          document.getElementById("tpl-role").value = src.role;
+          document.getElementById("tpl-desc").value = src.role_description;
+          document.getElementById("tpl-rules").value = (src.rules || []).join("\n");
+          document.getElementById("tpl-docs").value = (src.tool_docs || []).join("\n");
+          document.getElementById("tpl-own").value = (src.default_file_ownership || []).join("\n");
+          document.getElementById("tpl-tags").value = (src.tags || []).join(", ");
+        });
+      });
+
+      panel.querySelectorAll("[data-tpl-copy]").forEach(el => {
+        el.addEventListener("click", () => {
+          const id = el.dataset.tplCopy;
+          copyToClipboard(buildTeamPromptForTemplates([id]), id);
+        });
+      });
+
+      panel.querySelectorAll("[data-tpl-del]").forEach(el => {
+        el.addEventListener("click", async () => {
+          const id = el.dataset.tplDel;
+          try {
+            const res = await fetch(`/api/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || "Delete failed");
+            templates = data.templates || [];
+            selectedTemplateIds.delete(id);
+            if (editingTemplateId === id) editingTemplateId = null;
+            templateStatus = { text: `Deleted template "${id}".`, ok: true };
+            document.getElementById("badge-templates").textContent = String(templates.length);
+            renderTemplates();
+          } catch (err) {
+            templateStatus = { text: String(err.message || err), ok: false };
+            renderTemplates();
+          }
+        });
+      });
+
+      document.getElementById("tpl-form")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const payload = {
+          id: document.getElementById("tpl-id").value.trim() || undefined,
+          name: document.getElementById("tpl-name").value.trim(),
+          agent_type: document.getElementById("tpl-cli").value,
+          role: document.getElementById("tpl-role").value.trim(),
+          role_description: document.getElementById("tpl-desc").value.trim(),
+          rules: parseLines(document.getElementById("tpl-rules").value),
+          tool_docs: parseLines(document.getElementById("tpl-docs").value),
+          default_file_ownership: parseLines(document.getElementById("tpl-own").value),
+          tags: parseTags(document.getElementById("tpl-tags").value),
+        };
+        try {
+          const url = editingTemplateId ? `/api/templates/${encodeURIComponent(editingTemplateId)}` : "/api/templates";
+          const method = editingTemplateId ? "PUT" : "POST";
+          const res = await fetch(url, {
+            method,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.error || "Save failed");
+          templates = data.templates || [];
+          editingTemplateId = null;
+          templateStatus = { text: `Saved template "${data.template.id}".`, ok: true };
+          document.getElementById("badge-templates").textContent = String(templates.length);
+          renderTemplates();
+        } catch (err) {
+          templateStatus = { text: String(err.message || err), ok: false };
+          renderTemplates();
+        }
+      });
+    }
+
     // --- Boot ---
     connectWs();
+    loadTemplates();
   </script>
 </body>
 </html>
