@@ -44,6 +44,7 @@ import {
   SESSION_FILE,
 } from "../shared/constants.ts";
 import { resolveBrokerPort, brokerUrl } from "../shared/broker-url.ts";
+import { spawnBrokerDaemon } from "../shared/broker-daemon.ts";
 import {
   log as sharedLog,
   getGitRoot,
@@ -824,10 +825,10 @@ export abstract class BaseAdapter {
     }
 
     this.log("Starting broker daemon...");
-    const proc = Bun.spawn(["bun", this.brokerScript], {
+    spawnBrokerDaemon({
+      brokerScript: this.brokerScript,
       stdio: ["ignore", "ignore", "inherit"],
     });
-    proc.unref();
 
     for (let i = 0; i < BROKER_STARTUP_MAX_ATTEMPTS; i++) {
       await new Promise((r) => setTimeout(r, BROKER_STARTUP_POLL_MS));

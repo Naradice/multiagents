@@ -6,6 +6,7 @@
 import { fileURLToPath } from "node:url";
 import { resolveBrokerPort, brokerUrl } from "../shared/broker-url.ts";
 import { BrokerClient } from "../shared/broker-client.ts";
+import { spawnBrokerDaemon } from "../shared/broker-daemon.ts";
 
 const BROKER_PORT = resolveBrokerPort();
 const BROKER_URL = brokerUrl();
@@ -270,15 +271,12 @@ export async function runCli(args: string[]): Promise<void> {
     case "broker": {
       const sub = args[1];
       if (sub === "start") {
-        const proc = Bun.spawn(["bun", `${import.meta.dir}/../broker.ts`], {
-          stdio: ["ignore", "ignore", "ignore"],
-        });
-        proc.unref();
+        const pid = spawnBrokerDaemon();
         // Wait for broker to come up
         const client = new BrokerClient(BROKER_URL);
         for (let i = 0; i < 30; i++) {
           if (await client.isAlive()) {
-            console.log(`Broker started on ${BROKER_URL} (PID ${proc.pid})`);
+            console.log(`Broker started on ${BROKER_URL}${pid ? ` (PID ${pid})` : ""}`);
             return;
           }
           await Bun.sleep(200);

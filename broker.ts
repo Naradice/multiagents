@@ -11,7 +11,7 @@
  */
 
 import { Database } from "bun:sqlite";
-import { normalize } from "node:path";
+import { dirname, normalize } from "node:path";
 import {
   DEFAULT_DB_PATH,
   DEFAULT_LOCK_TIMEOUT_MS,
@@ -72,8 +72,8 @@ const DB_PATH = process.env.MULTIAGENTS_DB ?? DEFAULT_DB_PATH;
 const BROKER_VERSION = ((await Bun.file(new URL("./package.json", import.meta.url)).json()) as { version: string }).version;
 
 // Ensure parent directory exists
-const dbDir = DB_PATH.substring(0, DB_PATH.lastIndexOf("/"));
-if (dbDir) {
+const dbDir = dirname(DB_PATH);
+if (dbDir && dbDir !== ".") {
   try {
     const { mkdirSync } = require("node:fs");
     mkdirSync(dbDir, { recursive: true });

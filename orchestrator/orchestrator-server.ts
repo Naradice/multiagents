@@ -26,6 +26,7 @@ import {
   STUCK_THRESHOLD_MS,
 } from "../shared/constants.ts";
 import { brokerUrl } from "../shared/broker-url.ts";
+import { spawnBrokerDaemon } from "../shared/broker-daemon.ts";
 
 import { detectAgent, launchAgent, relaunchIntoSlot, announceNewMember, buildTeamContext, ENRICHED_PATH } from "./launcher.ts";
 import { getGuide, formatTopicList, type GuideTopic } from "./guide.ts";
@@ -252,11 +253,7 @@ async function ensureBroker(brokerClient: BrokerClient): Promise<void> {
   }
 
   log(LOG_PREFIX, "Starting broker daemon...");
-  const brokerScript = fileURLToPath(new URL("../broker.ts", import.meta.url));
-  const proc = Bun.spawn(["bun", brokerScript], {
-    stdio: ["ignore", "ignore", "inherit"],
-  });
-  proc.unref();
+  spawnBrokerDaemon({ stdio: ["ignore", "ignore", "inherit"] });
 
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 200));

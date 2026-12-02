@@ -4,7 +4,8 @@
 
 import { resolveBrokerPort, brokerUrl } from "../shared/broker-url.ts";
 import { BrokerClient } from "../shared/broker-client.ts";
-import { findExecutable, findExecutableWithFallback, resolveExecutablePath } from "../shared/executable.ts";
+import { spawnBrokerDaemon } from "../shared/broker-daemon.ts";
+import { findExecutableWithFallback } from "../shared/executable.ts";
 import * as path from "node:path";
 import * as os from "node:os";
 
@@ -95,9 +96,7 @@ export async function setup(): Promise<void> {
   const client = new BrokerClient(BROKER_URL);
   let brokerAlive = await client.isAlive();
   if (!brokerAlive) {
-    const brokerBin = findBrokerBinary();
-    const proc = Bun.spawn([brokerBin], { stdio: ["ignore", "ignore", "ignore"] });
-    proc.unref();
+    spawnBrokerDaemon();
     for (let i = 0; i < 30; i++) {
       if (await client.isAlive()) { brokerAlive = true; break; }
       await Bun.sleep(200);
@@ -125,12 +124,4 @@ export async function setup(): Promise<void> {
   \x1b[90mmultiagents peers\x1b[0m         List connected agents
   \x1b[90mmultiagents install-mcp\x1b[0m   Reconfigure MCP if needed
 `);
-}
-
-function findBrokerBinary(): string {
-  const fromPath = findExecutable("multiagents-broker");
-  if (fromPath) return fromPath;
-  const bun = resolveExecutablePath(path.join(os.homedir(), ".bun", "bin", "multiagents-broker"));
-  if (bun) return bun;
-  return "multiagents-broker";
 }
