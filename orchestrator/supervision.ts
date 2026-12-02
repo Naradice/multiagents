@@ -124,3 +124,111 @@ export function watchdogInbox(slot: { status: string; paused: boolean }, peek: P
   }
   return { count: peek.count, msg_types: peek.msg_types, oldest_at: peek.oldest_at };
 }
+
+// ---------------------------------------------------------------------------
+// Zero-output hang watchdog (replaces token-burning [NUDGE] polling)
+// ---------------------------------------------------------------------------
+
+/** Default silence threshold while a driver turn is active before treating it as hung (15 min). */
+export const DEFAULT_HANG_TIMEOUT_MS = 15 * 60_000;
+
+export type HangAction = "kill" | "alert";
+
+export interface HangWatchdogConfig {
+  /** Zero or negative disables the hang watchdog. */
+  timeoutMs: number;
+  /** "kill" terminates the hung driver so crash-recovery respawns/resumes it; "alert" only notifies the orchestrator. */
+  action: HangAction;
+}
+
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const n = Number(raw.trim());
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+export function resolveHangWatchdogConfig(
+  env: Record<string, string | undefined> = process.env,
+): HangWatchdogConfig {
+  const timeoutMs = parseNonNegativeInt(env.MULTIAGENTS_HANG_TIMEOUT_MS, DEFAULT_HANG_TIMEOUT_MS);
+  const rawAction = env.MULTIAGENTS_HANG_ACTION?.trim().toLowerCase();
+  const action: HangAction = rawAction === "alert" ? "alert" : "kill";
+  return { timeoutMs, action };
+}
+
+export interface HangInput {
+  /** Driver currently has an active turn or forwarding call in progress. */
+  turnActive: boolean;
+  /** Last timestamp (ms) when the driver emitted real output / notifications. */
+  lastOutputAt: number;
+  paused: boolean;
+  released: boolean;
+  timeoutMs: number;
+  now: number;
+}
+
+/**
+ * Pure hang decision: only an active turn with zero output for `timeoutMs`
+ * counts as hung. Idle agents waiting for teammates are never considered hung.
+ */
+export function hangVerdict(input: HangInput): "ok" | "hung" {
+  if (input.timeoutMs <= 0) return "ok";
+  if (input.paused || input.released) return "ok";
+  if (!input.turnActive) return "ok";
+  return input.now - input.lastOutputAt >= input.timeoutMs ? "hung" : "ok";
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in [NUDGE] configuration (disabled by default to avoid wasting tokens)
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_NUDGE_THRESHOLD_MS = 5 * 60_000;
+export const DEFAULT_NUDGE_COOLDOWN_MS = 5 * 60_000;
+export const DEFAULT_NUDGE_MAX_COUNT = 1;
+
+export interface NudgeConfig {
+  enabled: boolean;
+  thresholdMs: number;
+  cooldownMs: number;
+  maxCount: number;
+}
+
+export function resolveNudgeConfig(
+  env: Record<string, string | undefined> = process.env,
+): NudgeConfig {
+  const enabled = env.MULTIAGENTS_NUDGE === "1" || env.MULTIAGENTS_NUDGE?.toLowerCase() === "true";
+  return {
+    enabled,
+    thresholdMs: parseNonNegativeInt(env.MULTIAGENTS_NUDGE_THRESHOLD_MS, DEFAULT_NUDGE_THRESHOLD_MS),
+    cooldownMs: parseNonNegativeInt(env.MULTIAGENTS_NUDGE_COOLDOWN_MS, DEFAULT_NUDGE_COOLDOWN_MS),
+    maxCount: parseNonNegativeInt(env.MULTIAGENTS_NUDGE_MAX_COUNT, DEFAULT_NUDGE_MAX_COUNT),
+  };
+}
+
+export interface NudgeInput {
+  config: NudgeConfig;
+  taskState: string | undefined;
+  paused: boolean;
+  driverBusy: boolean;
+  pendingCount: number;
+  lastActivityAt: number;
+  lastNudgedAt: number;
+  nudgesSent: number;
+  now: number;
+}
+
+/**
+ * Only nudge when explicitly enabled AND a working/addressing_feedback agent
+ * is idle with no pending messages, respecting threshold, cooldown, and maxCount.
+ */
+export function shouldSendNudge(input: NudgeInput): boolean {
+  const { config } = input;
+  if (!config.enabled || config.thresholdMs <= 0 || config.maxCount <= 0) return false;
+  if (input.paused || input.driverBusy) return false;
+  if (input.taskState !== "working" && input.taskState !== "addressing_feedback") return false;
+  if (input.pendingCount > 0) return false;
+  if (input.nudgesSent >= config.maxCount) return false;
+  if (input.now - input.lastActivityAt < config.thresholdMs) return false;
+  if (input.lastNudgedAt > 0 && input.now - input.lastNudgedAt < config.cooldownMs) return false;
+  return true;
+}

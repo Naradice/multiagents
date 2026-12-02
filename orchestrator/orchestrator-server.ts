@@ -40,7 +40,16 @@ import { getTeamStatus, formatTeamStatusForDisplay } from "./progress.ts";
 import { checkGuardrails, enforceGuardrails } from "./guardrails.ts";
 import { handleAgentCrash, clearAllCrashHistory } from "./recovery.ts";
 import { controlSession, broadcastToTeam, resolveTarget } from "./session-control.ts";
-import { DriverRegistry, nonOverlapping, releaseVerdict, watchdogInbox } from "./supervision.ts";
+import {
+  DriverRegistry,
+  hangVerdict,
+  nonOverlapping,
+  releaseVerdict,
+  resolveHangWatchdogConfig,
+  resolveNudgeConfig,
+  shouldSendNudge,
+  watchdogInbox,
+} from "./supervision.ts";
 
 const LOG_PREFIX = "orchestrator";
 const BROKER_URL = brokerUrl();
@@ -1614,11 +1623,60 @@ function startBackgroundLoops(brokerClient: BrokerClient): void {
     closeDriver(state).catch((err) => log(LOG_PREFIX, `Closing driver for slot ${slotId} failed: ${err}`));
   }
 
+  const hangConfig = resolveHangWatchdogConfig();
+  const nudgeConfig = resolveNudgeConfig();
+  const hangHandled = new WeakSet<DriverSlot>();
+
+  // Zero-output hang watchdog: if a driver is mid-turn with no stdout/notification
+  // activity for `hangConfig.timeoutMs` (default 15m), alert and (by default) kill
+  // the stuck process so crash recovery respawns/resumes it — spending zero tokens.
+  async function checkIfHung(sessionId: string, slotId: number, state: DriverSlot): Promise<void> {
+    if (hangConfig.timeoutMs <= 0 || hangHandled.has(state) || !state.driver.alive) return;
+    const turnActive = state.busy || (state.kind === "codex" ? state.driver.activeTurnId !== null : state.driver.busy);
+    const lastOutputAt = state.kind === "codex" ? state.driver.lastNotificationActivity : state.driver.lastActivity;
+    const now = Date.now();
+    if (!turnActive || now - lastOutputAt < hangConfig.timeoutMs) return;
+
+    let paused = false;
+    let released = false;
+    try {
+      const slot = await brokerClient.getSlot(slotId);
+      paused = slot.paused === true || (slot.paused as unknown as number) === 1;
+      released = slot.task_state === "released";
+    } catch { /* broker unreachable — proceed conservatively */ }
+
+    if (hangVerdict({ turnActive, lastOutputAt, paused, released, timeoutMs: hangConfig.timeoutMs, now }) !== "hung") {
+      return;
+    }
+
+    hangHandled.add(state);
+    const silentMin = Math.round((now - lastOutputAt) / 60_000);
+    const actionLabel = hangConfig.action === "kill" ? "killing for auto-respawn" : "alert only";
+    const message = `${state.kind} driver in slot ${slotId} produced no output for ${silentMin}m mid-turn (${actionLabel})`;
+    log(LOG_PREFIX, message);
+    pendingEvents.push({
+      type: "agent_hung",
+      severity: "critical",
+      slotId,
+      sessionId,
+      message,
+      data: { silent_ms: now - lastOutputAt, action: hangConfig.action, kind: state.kind },
+    });
+
+    if (hangConfig.action === "kill") {
+      // Triggers onDriverExit -> respawnAfterCrash (with flap guard and session resume).
+      state.driver.kill().catch((err) => log(LOG_PREFIX, `Failed to kill hung driver in slot ${slotId}: ${err}`));
+    }
+  }
+
   // One tick at a time: a slow driver call must not let the next tick hand out the same messages again.
   setInterval(nonOverlapping(async () => {
     for (const [sessionId, drivers] of activeDrivers.sessions()) {
       for (const [slotId, state] of drivers) {
         if (!state.driver.alive) continue;
+
+        try { await checkIfHung(sessionId, slotId, state); } catch (err) { log(LOG_PREFIX, `Hang check failed for slot ${slotId}: ${err}`); }
+        if (!state.driver.alive || hangHandled.has(state)) continue;
 
         if (state.kind === "codex") {
           try { await interruptIfStuck(slotId, state); } catch (err) { log(LOG_PREFIX, `Interrupt check failed for slot ${slotId}: ${err}`); }
@@ -1636,42 +1694,61 @@ function startBackgroundLoops(brokerClient: BrokerClient): void {
     }
   }), 3_000);
 
-  // Stuck agent nudge loop — every 45s, nudge agents silent for >1 min
-  setInterval(async () => {
-    for (const sessionId of activeProcesses.keys()) {
-      try {
-        const slots = await brokerClient.listSlots(sessionId);
-        for (const slot of slots) {
-          if (slot.status !== "connected" || !slot.peer_id) continue;
-          if (slot.paused === true || (slot.paused as unknown as number) === 1) continue;
+  // Opt-in [NUDGE] loop — disabled by default (MULTIAGENTS_NUDGE=1 to enable)
+  // to prevent burning tokens on waiting or working agents.
+  if (nudgeConfig.enabled) {
+    const nudgeTracker = new Map<number, { lastActivitySeen: number; lastNudgedAt: number; count: number }>();
+    setInterval(nonOverlapping(async () => {
+      for (const sessionId of activeProcesses.keys()) {
+        try {
+          const slots = await brokerClient.listSlots(sessionId);
+          for (const slot of slots) {
+            if (slot.status !== "connected" || !slot.peer_id) continue;
+            const paused = slot.paused === true || (slot.paused as unknown as number) === 1;
+            const taskState = (slot as any).task_state as string | undefined;
 
-          // Skip agents in truly terminal task states — no point nudging them
-          const taskState = (slot as any).task_state;
-          if (taskState === "approved" || taskState === "released") continue;
-          // Note: done_pending_review agents are NOT skipped — they may need
-          // to respond to feedback or review requests from teammates.
+            const lastActivityAt = (() => {
+              if (slot.context_snapshot) {
+                try {
+                  const snap = JSON.parse(slot.context_snapshot);
+                  if (snap.updated_at) return Number(snap.updated_at) || 0;
+                } catch { /* ok */ }
+              }
+              return slot.last_connected ?? 0;
+            })();
 
-          // Codex driver-managed agents get nudges delivered via the
-          // forwarding loop (steer or reply). Don't skip them — they need
-          // nudges too, especially to prompt signal_done after long turns.
-
-          // Check last_connected or context_snapshot for activity
-          const lastActivity = (() => {
-            if (slot.context_snapshot) {
-              try {
-                const snap = JSON.parse(slot.context_snapshot);
-                if (snap.updated_at) return snap.updated_at;
-              } catch { /* ok */ }
+            const entry = nudgeTracker.get(slot.id);
+            if (!entry || lastActivityAt > entry.lastActivitySeen) {
+              nudgeTracker.set(slot.id, { lastActivitySeen: lastActivityAt, lastNudgedAt: 0, count: 0 });
             }
-            return slot.last_connected ?? 0;
-          })();
+            const tracker = nudgeTracker.get(slot.id)!;
 
-          const silentMs = Date.now() - lastActivity;
-          if (silentMs > 1 * 60 * 1000) {
+            const drv = activeDrivers.get(sessionId, slot.id);
+            const driverBusy = drv
+              ? drv.busy || (drv.kind === "codex" ? drv.driver.activeTurnId !== null : drv.driver.busy)
+              : false;
+            const peek = await brokerClient.peekUndelivered(slot.id).catch(() => ({ count: 0 }));
+            const now = Date.now();
+
+            if (!shouldSendNudge({
+              config: nudgeConfig,
+              taskState,
+              paused,
+              driverBusy,
+              pendingCount: peek.count,
+              lastActivityAt,
+              lastNudgedAt: tracker.lastNudgedAt,
+              nudgesSent: tracker.count,
+              now,
+            })) {
+              continue;
+            }
+
             const agentName = slot.display_name || `slot ${slot.id}`;
-            const silentMin = Math.round(silentMs / 60000);
+            const silentMin = Math.round((now - lastActivityAt) / 60_000);
+            tracker.lastNudgedAt = now;
+            tracker.count += 1;
 
-            // Nudge the agent
             await brokerClient.sendMessage({
               from_id: "orchestrator",
               to_id: slot.peer_id,
@@ -1682,20 +1759,19 @@ function startBackgroundLoops(brokerClient: BrokerClient): void {
               session_id: sessionId,
             });
 
-            // Also alert the orchestrator user via pending events
             pendingEvents.push({
               type: "agent_silent",
-              severity: silentMs > 5 * 60 * 1000 ? "warning" : "info",
+              severity: "info",
               slotId: slot.id,
               sessionId,
-              message: `${agentName} (${slot.role || "unknown"}) silent for ${silentMin}m — task_state: ${(slot as any).task_state || "idle"}. May need intervention.`,
+              message: `${agentName} (${slot.role || "unknown"}) silent for ${silentMin}m — task_state: ${taskState || "idle"}.`,
             });
-            log(LOG_PREFIX, `Nudged silent agent ${agentName} (${silentMin}m silent)`);
+            log(LOG_PREFIX, `Nudged silent agent ${agentName} (${silentMin}m silent, #${tracker.count})`);
           }
-        }
-      } catch { /* ok */ }
-    }
-  }, 45_000);
+        } catch { /* ok */ }
+      }
+    }), 45_000);
+  }
 
   // Conflict detection loop — basic git status monitoring
   conflictTimer = setInterval(async () => {

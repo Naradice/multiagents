@@ -6,9 +6,17 @@
 
 import { test, expect, describe } from "bun:test";
 import {
+  DEFAULT_HANG_TIMEOUT_MS,
+  DEFAULT_NUDGE_COOLDOWN_MS,
+  DEFAULT_NUDGE_MAX_COUNT,
+  DEFAULT_NUDGE_THRESHOLD_MS,
   DriverRegistry,
+  hangVerdict,
   nonOverlapping,
   releaseVerdict,
+  resolveHangWatchdogConfig,
+  resolveNudgeConfig,
+  shouldSendNudge,
   watchdogInbox,
   RELEASE_IDLE_MS,
   RELEASE_MAX_WAIT_MS,
@@ -138,5 +146,91 @@ describe("watchdogInbox", () => {
   test("a paused agent is never judged", () => {
     expect(watchdogInbox({ status: "connected", paused: true }, peek)).toBeNull();
     expect(watchdogInbox({ status: "connected", paused: 1 as unknown as boolean }, peek)).toBeNull();
+  });
+});
+
+describe("hangVerdict & resolveHangWatchdogConfig", () => {
+  const now = 10_000_000;
+
+  test("defaults to 15m timeout with kill action and respects env overrides", () => {
+    expect(resolveHangWatchdogConfig({})).toEqual({ timeoutMs: DEFAULT_HANG_TIMEOUT_MS, action: "kill" });
+    expect(resolveHangWatchdogConfig({ MULTIAGENTS_HANG_TIMEOUT_MS: "0" })).toEqual({ timeoutMs: 0, action: "kill" });
+    expect(resolveHangWatchdogConfig({ MULTIAGENTS_HANG_TIMEOUT_MS: "600000", MULTIAGENTS_HANG_ACTION: "alert" })).toEqual({
+      timeoutMs: 600_000,
+      action: "alert",
+    });
+    expect(resolveHangWatchdogConfig({ MULTIAGENTS_HANG_TIMEOUT_MS: "invalid", MULTIAGENTS_HANG_ACTION: "unknown" })).toEqual({
+      timeoutMs: DEFAULT_HANG_TIMEOUT_MS,
+      action: "kill",
+    });
+  });
+
+  test("only flags an active turn with zero output for at least timeoutMs", () => {
+    const base = { turnActive: true, lastOutputAt: now - DEFAULT_HANG_TIMEOUT_MS, paused: false, released: false, timeoutMs: DEFAULT_HANG_TIMEOUT_MS, now };
+    expect(hangVerdict(base)).toBe("hung");
+    expect(hangVerdict({ ...base, lastOutputAt: now - DEFAULT_HANG_TIMEOUT_MS + 1 })).toBe("ok");
+    expect(hangVerdict({ ...base, turnActive: false })).toBe("ok");
+    expect(hangVerdict({ ...base, paused: true })).toBe("ok");
+    expect(hangVerdict({ ...base, released: true })).toBe("ok");
+    expect(hangVerdict({ ...base, timeoutMs: 0 })).toBe("ok");
+  });
+});
+
+describe("resolveNudgeConfig & shouldSendNudge", () => {
+  const now = 10_000_000;
+
+  test("nudging is disabled by default and opt-in via MULTIAGENTS_NUDGE=1", () => {
+    expect(resolveNudgeConfig({})).toEqual({
+      enabled: false,
+      thresholdMs: DEFAULT_NUDGE_THRESHOLD_MS,
+      cooldownMs: DEFAULT_NUDGE_COOLDOWN_MS,
+      maxCount: DEFAULT_NUDGE_MAX_COUNT,
+    });
+    expect(resolveNudgeConfig({ MULTIAGENTS_NUDGE: "1", MULTIAGENTS_NUDGE_MAX_COUNT: "2" })).toEqual({
+      enabled: true,
+      thresholdMs: DEFAULT_NUDGE_THRESHOLD_MS,
+      cooldownMs: DEFAULT_NUDGE_COOLDOWN_MS,
+      maxCount: 2,
+    });
+  });
+
+  test("never nudges when disabled, busy, waiting in idle/done_pending_review, or over maxCount/cooldown", () => {
+    const enabledCfg = { enabled: true, thresholdMs: 300_000, cooldownMs: 300_000, maxCount: 1 };
+    const base = {
+      config: enabledCfg,
+      taskState: "working",
+      paused: false,
+      driverBusy: false,
+      pendingCount: 0,
+      lastActivityAt: now - 300_000,
+      lastNudgedAt: 0,
+      nudgesSent: 0,
+      now,
+    };
+
+    expect(shouldSendNudge(base)).toBe(true);
+    expect(shouldSendNudge({ ...base, taskState: "addressing_feedback" })).toBe(true);
+    expect(shouldSendNudge({ ...base, config: { ...enabledCfg, enabled: false } })).toBe(false);
+    expect(shouldSendNudge({ ...base, taskState: "idle" })).toBe(false);
+    expect(shouldSendNudge({ ...base, taskState: "done_pending_review" })).toBe(false);
+    expect(shouldSendNudge({ ...base, taskState: "approved" })).toBe(false);
+    expect(shouldSendNudge({ ...base, taskState: "released" })).toBe(false);
+    expect(shouldSendNudge({ ...base, paused: true })).toBe(false);
+    expect(shouldSendNudge({ ...base, driverBusy: true })).toBe(false);
+    expect(shouldSendNudge({ ...base, pendingCount: 1 })).toBe(false);
+    expect(shouldSendNudge({ ...base, nudgesSent: 1 })).toBe(false);
+    expect(shouldSendNudge({ ...base, lastActivityAt: now - 299_999 })).toBe(false);
+    expect(shouldSendNudge({
+      ...base,
+      config: { ...enabledCfg, maxCount: 2 },
+      nudgesSent: 1,
+      lastNudgedAt: now - 100_000,
+    })).toBe(false);
+    expect(shouldSendNudge({
+      ...base,
+      config: { ...enabledCfg, maxCount: 2 },
+      nudgesSent: 1,
+      lastNudgedAt: now - 300_000,
+    })).toBe(true);
   });
 });
