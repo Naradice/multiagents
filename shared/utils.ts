@@ -2,6 +2,8 @@
 // multiagents — Shared Utilities
 // ============================================================================
 
+import * as os from "node:os";
+import * as path from "node:path";
 import type { AgentType } from "./types.ts";
 import { AGENT_ID_PREFIXES } from "./constants.ts";
 
@@ -67,11 +69,13 @@ export function safeJsonParse<T>(str: string | null, fallback: T): T {
 }
 
 /** Resolve home directory in a path */
-export function expandHome(path: string): string {
-  if (path.startsWith("~/")) {
-    return `${process.env.HOME}${path.slice(1)}`;
+export function expandHome(inputPath: string): string {
+  const home = process.env.HOME || os.homedir();
+  if (inputPath === "~") return home;
+  if (inputPath.startsWith("~/") || inputPath.startsWith("~\\")) {
+    return path.join(home, inputPath.slice(2));
   }
-  return path;
+  return inputPath;
 }
 
 /** Truncate text to max length with ellipsis */
@@ -98,6 +102,7 @@ export async function getGitRoot(cwd: string): Promise<string | null> {
 
 /** Get parent process TTY */
 export function getTty(): string | null {
+  if (process.platform === "win32") return null;
   try {
     const ppid = process.ppid;
     if (!ppid) return null;
@@ -121,12 +126,37 @@ export function slugify(text: string): string {
 export { AGENT_ID_PREFIXES };
 
 /**
- * When the process with this pid started (`ps` lstart, C locale), or null if
- * that cannot be told. Distinguishes a process from a later one reusing its pid.
+ * When the process with this pid started, or null if that cannot be told.
+ * Distinguishes a process from a later one reusing its pid.
  */
 export function processStartTime(pid: number): string | null {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
   try {
-    const out = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], { env: { ...process.env, LC_ALL: "C" } }).stdout.toString().trim();
+    if (process.platform === "win32") {
+      const args = [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `(Get-Process -Id ${pid} -ErrorAction SilentlyContinue).StartTime.ToUniversalTime().ToString('o')`,
+      ];
+      let proc: ReturnType<typeof Bun.spawnSync>;
+      try {
+        proc = Bun.spawnSync(["powershell.exe", ...args], { stdout: "pipe", stderr: "ignore" });
+      } catch {
+        const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+        const psExe = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+        proc = Bun.spawnSync([psExe, ...args], { stdout: "pipe", stderr: "ignore" });
+      }
+      if (proc.exitCode !== 0) return null;
+      const out = new TextDecoder().decode(proc.stdout).trim();
+      return out || null;
+    }
+
+    const out = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], {
+      env: { ...process.env, LC_ALL: "C" },
+      stdout: "pipe",
+      stderr: "ignore",
+    }).stdout.toString().trim();
     return out || null;
   } catch {
     return null;

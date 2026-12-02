@@ -10,6 +10,7 @@
 //   multiagents web [session-id]
 // ============================================================================
 
+import { fileURLToPath } from "node:url";
 import { BrokerClient } from "../shared/broker-client.ts";
 import { DASHBOARD_REFRESH } from "../shared/constants.ts";
 import { resolveBrokerPort, brokerUrl } from "../shared/broker-url.ts";
@@ -212,8 +213,7 @@ let sessionId = await resolveSessionId(sessionArg);
 
 // --- HTML serving ---
 
-const DASHBOARD_DIR = new URL(".", import.meta.url).pathname;
-const indexHtml = Bun.file(`${DASHBOARD_DIR}index.html`);
+const indexHtml = Bun.file(fileURLToPath(new URL("./index.html", import.meta.url)));
 
 const server = Bun.serve({
   port: WEB_DASHBOARD_PORT,
@@ -331,6 +331,8 @@ if (!process.env.MULTIAGENTS_NO_OPEN) {
       Bun.spawn(["open", url], { stdio: ["ignore", "ignore", "ignore"] }).unref();
     } else if (platform === "linux") {
       Bun.spawn(["xdg-open", url], { stdio: ["ignore", "ignore", "ignore"] }).unref();
+    } else if (platform === "win32") {
+      Bun.spawn(["cmd", "/c", "start", "", url], { stdio: ["ignore", "ignore", "ignore"] }).unref();
     }
   } catch { /* non-critical */ }
 }

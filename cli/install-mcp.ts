@@ -23,8 +23,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { findExecutable, findExecutableWithFallback, resolveExecutablePath } from "../shared/executable.ts";
 
 const HOME = os.homedir();
+const LOCAL_APPDATA = process.env.LOCALAPPDATA ?? path.join(HOME, "AppData", "Local");
 const CLAUDE_PERMISSION_ENTRIES = ["mcp__multiagents", "mcp__multiagents-orch"] as const;
 const CLAUDE_STALE_PERMISSION_ENTRIES = ["mcp__multiagents__*", "mcp__multiagents-orch__*"] as const;
 const CODEX_ARGS_TOML = '["--agent-type", "codex"]';
@@ -44,18 +46,16 @@ const ORCH_SCRIPT = path.join(PACKAGE_ROOT, "orchestrator", "orchestrator-server
 
 // Resolve the bun binary (needed as the command since scripts use bun shebangs)
 function findBun(): string {
-  try {
-    const which = Bun.spawnSync(["which", "bun"]);
-    const found = new TextDecoder().decode(which.stdout).trim();
-    if (found) return found;
-  } catch { /* ok */ }
+  const fromPath = findExecutable("bun");
+  if (fromPath) return fromPath;
   // Fallback candidates
   for (const p of [
     path.join(HOME, ".bun", "bin", "bun"),
     "/usr/local/bin/bun",
     "/opt/homebrew/bin/bun",
   ]) {
-    if (fs.existsSync(p)) return p;
+    const resolved = resolveExecutablePath(p);
+    if (resolved) return resolved;
   }
   return "bun"; // assume on PATH
 }
@@ -67,12 +67,7 @@ interface AgentConfigResult {
   ok: boolean;
 }
 
-function findAgentCli(name: string): string | null {
-  try {
-    const which = Bun.spawnSync(["which", name]);
-    if (which.exitCode === 0) return new TextDecoder().decode(which.stdout).trim();
-  } catch { /* ok */ }
-
+export function findAgentCli(name: string): string | null {
   const knownPaths: Record<string, string[]> = {
     claude: [
       path.join(HOME, ".local", "bin", "claude"),
@@ -94,15 +89,13 @@ function findAgentCli(name: string): string | null {
     ],
     agy: [
       path.join(HOME, ".local", "bin", "agy"),
+      ...(process.platform === "win32" ? [path.join(LOCAL_APPDATA, "agy", "bin", "agy")] : []),
       "/usr/local/bin/agy",
       "/opt/homebrew/bin/agy",
     ],
   };
 
-  for (const p of (knownPaths[name] ?? [])) {
-    if (fs.existsSync(p)) return p;
-  }
-  return null;
+  return findExecutableWithFallback(name, knownPaths[name]);
 }
 
 function errMsg(e: unknown): string {

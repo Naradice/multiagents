@@ -201,27 +201,65 @@ export function parseBrokerHealth(body: unknown): BrokerHealth | null {
   return health;
 }
 
+/** Parse `netstat.exe -ano` output and return unique PIDs with a TCP socket LISTENING on `port`. */
+export function parseNetstatListeningPids(output: string, port: number): string[] {
+  const target = String(port);
+  const pids = new Set<string>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const parts = rawLine.trim().split(/\s+/);
+    if (parts.length < 5) continue;
+    const [proto, localAddr, , state, pid] = parts;
+    if (proto?.toUpperCase() !== "TCP") continue;
+    if (state?.toUpperCase() !== "LISTENING") continue;
+    if (!localAddr || !pid || pid === "0" || !/^\d+$/.test(pid)) continue;
+    const sep = localAddr.lastIndexOf(":");
+    if (sep === -1) continue;
+    if (localAddr.slice(sep + 1) === target) {
+      pids.add(pid);
+    }
+  }
+  return [...pids];
+}
+
 /**
  * Pids listening on the port — not the clients connected to it, which
- * `lsof -ti :port` would also list — or null when lsof is unavailable.
+ * `lsof -ti :port` would also list — or null when the port inspector is unavailable.
  */
-export function listeningPids(port: number, opts: { lsof?: string } = {}): string[] | null {
+export function listeningPids(port: number, opts: { lsof?: string; netstat?: string } = {}): string[] | null {
+  if (opts.lsof === undefined && process.platform === "win32") {
+    try {
+      const cmd = opts.netstat ?? "netstat.exe";
+      let proc: ReturnType<typeof Bun.spawnSync>;
+      try {
+        proc = Bun.spawnSync([cmd, "-ano"], { stdout: "pipe", stderr: "ignore" });
+      } catch {
+        if (opts.netstat !== undefined) return null;
+        const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+        proc = Bun.spawnSync([path.join(systemRoot, "System32", "netstat.exe"), "-ano"], { stdout: "pipe", stderr: "ignore" });
+      }
+      if (proc.exitCode !== 0) return null;
+      return parseNetstatListeningPids(new TextDecoder().decode(proc.stdout), port);
+    } catch {
+      return null;
+    }
+  }
+
   try {
     const proc = Bun.spawnSync([opts.lsof ?? "lsof", "-ti", `tcp:${port}`, "-sTCP:LISTEN"]);
-    return new TextDecoder().decode(proc.stdout).trim().split("\n").filter(Boolean);
+    return new TextDecoder().decode(proc.stdout).trim().split(/\r?\n/).filter(Boolean);
   } catch {
     return null;
   }
 }
 
 /** Stop the broker: the pid it reported, else whatever listens on the port. Returns the pids signalled. */
-export function stopBrokerProcess(health: BrokerHealth, port: number, opts: { lsof?: string } = {}): number[] {
+export function stopBrokerProcess(health: BrokerHealth, port: number, opts: { lsof?: string; netstat?: string } = {}): number[] {
   if (health.pid !== undefined) {
     process.kill(health.pid, "SIGTERM");
     return [health.pid];
   }
   const pids = listeningPids(port, opts);
-  if (pids === null) throw new Error("the broker did not report its pid and lsof is not available to find it");
+  if (pids === null) throw new Error("the broker did not report its pid and lsof/netstat is not available to find it");
   for (const pid of pids) process.kill(parseInt(pid, 10), "SIGTERM");
   return pids.map((pid) => parseInt(pid, 10));
 }
@@ -229,7 +267,7 @@ export function stopBrokerProcess(health: BrokerHealth, port: number, opts: { ls
 /** Stop the broker listening on the port (it shuts down cleanly on SIGTERM); returns the pids signalled. */
 export function stopBrokerOnPort(port: number): string[] {
   const pids = listeningPids(port);
-  if (pids === null) throw new Error("lsof is not available, so the broker process cannot be found; stop it by pid instead");
+  if (pids === null) throw new Error("lsof/netstat is not available, so the broker process cannot be found; stop it by pid instead");
   for (const pid of pids) process.kill(parseInt(pid, 10), "SIGTERM");
   return pids;
 }

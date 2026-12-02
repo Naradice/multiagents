@@ -5,7 +5,7 @@
  */
 
 import { test, expect, describe } from "bun:test";
-import { detectInstall, upgradeCommand, runUpdate, listeningPids, parseBrokerHealth, stopBrokerProcess, probeBrokerHealth, type UpdateDeps } from "../cli/update.ts";
+import { detectInstall, upgradeCommand, runUpdate, listeningPids, parseNetstatListeningPids, parseBrokerHealth, stopBrokerProcess, probeBrokerHealth, type UpdateDeps } from "../cli/update.ts";
 
 const BUN_ROOT = "/Users/me/.bun/install/global/node_modules/multiagents";
 const NPM_ROOT = "/usr/local/lib/node_modules/multiagents";
@@ -47,7 +47,7 @@ describe("detectInstall", () => {
   });
 
   test("a copy with a .git directory is a source checkout", () => {
-    expect(detectInstall("/Users/me/Documents/multiagents", { env: {}, exists: (p) => p.endsWith("/.git") })).toBe("source");
+    expect(detectInstall("/Users/me/Documents/multiagents", { env: {}, exists: (p) => /[\\/]\.git$/.test(p) })).toBe("source");
   });
 
   test("pnpm and yarn global installs are recognised so npm does not get a stray second copy", () => {
@@ -87,7 +87,7 @@ describe("stopBrokerProcess", () => {
   });
 
   test("stops the pid the broker reported without needing lsof", async () => {
-    const victim = Bun.spawn(["sleep", "600"], { stdout: "ignore", stderr: "ignore" });
+    const victim = Bun.spawn([process.execPath, "-e", "await Bun.sleep(600_000)"], { stdout: "ignore", stderr: "ignore" });
     const stopped = stopBrokerProcess({ peers: 0, pid: victim.pid }, 17909, { lsof: "definitely-not-installed-xyz" });
     expect(stopped).toEqual([victim.pid]);
     const ended = await Promise.race([victim.exited.then(() => true), Bun.sleep(3000).then(() => false)]);
@@ -128,9 +128,26 @@ describe("probeBrokerHealth", () => {
 });
 
 describe("listeningPids", () => {
-  test.skipIf(!Bun.which("lsof"))("names only the process listening on the port, never clients connected to it", async () => {
+  test("parseNetstatListeningPids extracts only unique LISTENING TCP pids for the exact port", () => {
+    const sample = [
+      "Active Connections",
+      "",
+      "  Proto  Local Address          Foreign Address        State           PID",
+      "  TCP    0.0.0.0:7899           0.0.0.0:0              LISTENING       4242",
+      "  TCP    [::]:7899              [::]:0                 LISTENING       4242",
+      "  TCP    127.0.0.1:7899         127.0.0.1:54321        ESTABLISHED     9999",
+      "  TCP    0.0.0.0:78990          0.0.0.0:0              LISTENING       8888",
+      "  TCP    0.0.0.0:7899           0.0.0.0:0              LISTENING       0",
+      "  UDP    0.0.0.0:7899           *:*                                    7777",
+    ].join("\r\n");
+    expect(parseNetstatListeningPids(sample, 7899)).toEqual(["4242"]);
+    expect(parseNetstatListeningPids(sample, 78990)).toEqual(["8888"]);
+    expect(parseNetstatListeningPids(sample, 7900)).toEqual([]);
+  });
+
+  test.skipIf(process.platform !== "win32" && !Bun.which("lsof"))("names only the process listening on the port, never clients connected to it", async () => {
     const port = 17909;
-    const server = Bun.spawn(["bun", "-e", `Bun.serve({ port: ${port}, fetch: () => new Response("ok") })`], { stdout: "ignore", stderr: "ignore" });
+    const server = Bun.spawn([process.execPath, "-e", `Bun.serve({ port: ${port}, fetch: () => new Response("ok") })`], { stdout: "ignore", stderr: "ignore" });
     let client: { end: () => void } | null = null;
     try {
       for (let i = 0; i < 50; i++) {
@@ -181,7 +198,7 @@ describe("runUpdate", () => {
   });
 
   test("--check also works from a source checkout", async () => {
-    const { deps, runs } = fakeDeps({ packageRoot: "/Users/me/Documents/multiagents", exists: (p) => p.endsWith("/.git") });
+    const { deps, runs } = fakeDeps({ packageRoot: "/Users/me/Documents/multiagents", exists: (p) => /[\\/]\.git$/.test(p) });
     const result = await runUpdate(["--check"], deps);
     expect(runs).toEqual([]);
     expect(result).toMatchObject({ ok: true, action: "check", kind: "source", installed: "0.5.0", latest: "0.6.0" });
@@ -213,7 +230,7 @@ describe("runUpdate", () => {
   });
 
   test("a source checkout is not upgraded through a package manager", async () => {
-    const { deps, runs, log } = fakeDeps({ packageRoot: "/Users/me/Documents/multiagents", exists: (p) => p.endsWith("/.git") });
+    const { deps, runs, log } = fakeDeps({ packageRoot: "/Users/me/Documents/multiagents", exists: (p) => /[\\/]\.git$/.test(p) });
     const result = await runUpdate([], deps);
     expect(runs).toEqual([]);
     expect(result).toMatchObject({ ok: true, action: "source-checkout", kind: "source" });

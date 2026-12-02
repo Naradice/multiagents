@@ -4,7 +4,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 const REPO_ROOT = process.cwd();
-const SAFE_PATH = "/usr/bin:/bin";
+const IS_WIN = process.platform === "win32";
+const SAFE_PATH = IS_WIN
+  ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32")
+  : "/usr/bin:/bin";
 const BUN_BIN = process.execPath;
 
 const tempHomes: string[] = [];
@@ -20,7 +23,11 @@ function makeTempHome(): string {
   return home;
 }
 
-function writeExecutable(home: string, name: string, script: string): void {
+function writeExecutable(home: string, name: string, script: string, winScript?: string): void {
+  if (IS_WIN) {
+    fs.writeFileSync(path.join(home, "bin", `${name}.cmd`), winScript ?? "@echo off\r\nexit /b 0\r\n");
+    return;
+  }
   fs.writeFileSync(path.join(home, "bin", name), script, { mode: 0o755 });
 }
 
@@ -30,7 +37,9 @@ function runWithHome(home: string, command: string[]): { exitCode: number | null
     env: {
       ...process.env,
       HOME: home,
-      PATH: `${path.join(home, "bin")}:${SAFE_PATH}`,
+      USERPROFILE: home,
+      LOCALAPPDATA: path.join(home, "AppData", "Local"),
+      PATH: `${path.join(home, "bin")}${path.delimiter}${SAFE_PATH}`,
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -120,6 +129,7 @@ describe("install-mcp / preuninstall", () => {
       home,
       "claude",
       "#!/bin/sh\nif [ \"$1\" = \"mcp\" ] && [ \"$2\" = \"add\" ]; then\n  exit 1\nfi\nexit 0\n",
+      "@echo off\r\nif \"%1\"==\"mcp\" if \"%2\"==\"add\" exit /b 1\r\nexit /b 0\r\n",
     );
     for (const name of ["codex", "multiagents-server", "multiagents-orch"]) {
       writeExecutable(home, name, "#!/bin/sh\nexit 0\n");

@@ -14,6 +14,7 @@ import type { Subprocess } from "bun";
 import type { AgentType, AgentLaunchConfig, Slot } from "../shared/types.ts";
 import type { BrokerClient } from "../shared/broker-client.ts";
 import { log, processStartTime } from "../shared/utils.ts";
+import { findExecutable } from "../shared/executable.ts";
 import { DEFAULT_BROKER_PORT } from "../shared/constants.ts";
 import { resolveBrokerPort } from "../shared/broker-url.ts";
 import { FULL_PROTOCOL, SHORT_PROTOCOL } from "../adapters/protocol-text.ts";
@@ -23,6 +24,7 @@ import { CodexDriver } from "./codex-driver.ts";
 import { AntigravityDriver, antigravityCommand } from "./antigravity-driver.ts";
 import * as path from "node:path";
 import * as fs from "node:fs";
+import * as os from "node:os";
 
 const LOG_PREFIX = "launcher";
 
@@ -39,7 +41,7 @@ const CLAUDE_MAX_TURNS = 200;
  * and spawned child processes can find claude, codex, gemini, bun, etc.
  */
 function enrichedPath(): string {
-  const home = process.env.HOME ?? "";
+  const home = os.homedir() || process.env.HOME || "";
   const extra = [
     path.join(home, ".bun", "bin"),
     path.join(home, ".local", "bin"),
@@ -52,11 +54,11 @@ function enrichedPath(): string {
     path.join(home, "bin"),
   ];
   const current = process.env.PATH ?? "";
-  const dirs = new Set(current.split(":"));
+  const dirs = new Set(current.split(path.delimiter).filter(Boolean));
   for (const d of extra) {
     if (!dirs.has(d)) dirs.add(d);
   }
-  return [...dirs].join(":");
+  return [...dirs].join(path.delimiter);
 }
 
 /** Cached enriched PATH — computed once per process. */
@@ -120,10 +122,9 @@ export async function detectAgent(type: AgentType): Promise<AgentDetection> {
 
   // MULTIAGENTS_ANTIGRAVITY_COMMAND may name another binary plus leading arguments
   const command = type === "antigravity" ? antigravityCommand() : [cmd];
-  const which = Bun.spawnSync(["which", command[0]!], { env: spawnEnv });
-  const binPath = new TextDecoder().decode(which.stdout).trim();
+  const binPath = findExecutable(command[0]!, { env: spawnEnv });
 
-  if (which.exitCode !== 0 || !binPath) {
+  if (!binPath) {
     return { available: false };
   }
 
@@ -133,7 +134,7 @@ export async function detectAgent(type: AgentType): Promise<AgentDetection> {
     const proc = Bun.spawnSync([binPath, ...command.slice(1), "--version"], { env: spawnEnv, timeout: 15_000 });
     const out = new TextDecoder().decode(proc.stdout).trim();
     if (proc.exitCode === 0 && out) {
-      version = out.split("\n")[0];
+      version = out.split(/\r?\n/)[0]?.trim() || undefined;
     }
   } catch {
     // Version detection is best-effort
@@ -155,7 +156,7 @@ export function mcpServerCommand(agentType: AgentType): { command: string; args:
 
 /** The MCP config the Antigravity CLI, app and IDE share (https://antigravity.google/docs/mcp). */
 export function antigravityMcpConfigPath(): string {
-  return path.join(process.env.HOME ?? "", ".gemini", "config", "mcp_config.json");
+  return path.join(process.env.HOME || os.homedir(), ".gemini", "config", "mcp_config.json");
 }
 
 /**
@@ -270,7 +271,7 @@ export function codexThreadConfigFor(toml: string): Record<string, unknown> | un
 /** Config overrides for a Codex thread the orchestrator drives. */
 export function codexThreadConfig(): Record<string, unknown> | undefined {
   try {
-    return codexThreadConfigFor(fs.readFileSync(path.join(process.env.HOME ?? "", ".codex", "config.toml"), "utf-8"));
+    return codexThreadConfigFor(fs.readFileSync(path.join(process.env.HOME || os.homedir(), ".codex", "config.toml"), "utf-8"));
   } catch {
     return undefined;
   }
@@ -312,8 +313,9 @@ export async function ensureMcpConfigs(projectDir: string, sessionId: string, ag
   // MCP server discovery, and `-c mcp_servers.*` overrides are silently
   // dropped. The ONLY way to inject MCP servers is the global config file.
   const portOverride = brokerPortOverride();
+  const homeDir = process.env.HOME || os.homedir();
   if (writeCodex) {
-    const codexGlobalDir = path.join(process.env.HOME ?? "", ".codex");
+    const codexGlobalDir = path.join(homeDir, ".codex");
     if (!fs.existsSync(codexGlobalDir)) fs.mkdirSync(codexGlobalDir, { recursive: true });
 
     const codexTomlPath = path.join(codexGlobalDir, "config.toml");
@@ -325,7 +327,7 @@ export async function ensureMcpConfigs(projectDir: string, sessionId: string, ag
   }
 
   // --- Gemini: ~/.gemini/settings.json ---
-  const geminiSettingsPath = path.join(process.env.HOME ?? "", ".gemini", "settings.json");
+  const geminiSettingsPath = path.join(homeDir, ".gemini", "settings.json");
   if (writeGemini) try {
     let geminiConfig: Record<string, unknown> = {};
     try {

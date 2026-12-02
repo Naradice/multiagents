@@ -4,12 +4,14 @@
 
 import { resolveBrokerPort, brokerUrl } from "../shared/broker-url.ts";
 import { BrokerClient } from "../shared/broker-client.ts";
+import { findExecutable, findExecutableWithFallback, resolveExecutablePath } from "../shared/executable.ts";
 import * as path from "node:path";
-import * as fs from "node:fs";
 import * as os from "node:os";
 
 const BROKER_PORT = resolveBrokerPort();
 const BROKER_URL = brokerUrl();
+
+const LOCAL_APPDATA = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
 
 /** Known install locations per agent type. */
 const KNOWN_PATHS: Record<string, string[]> = {
@@ -33,25 +35,14 @@ const KNOWN_PATHS: Record<string, string[]> = {
   ],
   agy: [
     path.join(os.homedir(), ".local", "bin", "agy"),
+    ...(process.platform === "win32" ? [path.join(LOCAL_APPDATA, "agy", "bin", "agy")] : []),
     "/usr/local/bin/agy",
     "/opt/homebrew/bin/agy",
   ],
 };
 
-function detectAgent(name: string): { available: boolean; version?: string; resolvedPath?: string } {
-  let agentPath: string | null = null;
-  try {
-    const which = Bun.spawnSync(["which", name]);
-    if (which.exitCode === 0) {
-      agentPath = new TextDecoder().decode(which.stdout).trim();
-    }
-  } catch { /* which failed */ }
-
-  if (!agentPath) {
-    for (const p of (KNOWN_PATHS[name] ?? [])) {
-      if (fs.existsSync(p)) { agentPath = p; break; }
-    }
-  }
+export function detectAgent(name: string): { available: boolean; version?: string; resolvedPath?: string } {
+  const agentPath = findExecutableWithFallback(name, KNOWN_PATHS[name]);
 
   if (!agentPath) return { available: false };
 
@@ -59,7 +50,7 @@ function detectAgent(name: string): { available: boolean; version?: string; reso
   try {
     const ver = Bun.spawnSync([agentPath, "--version"], { timeout: 5000 });
     if (ver.exitCode === 0) {
-      version = new TextDecoder().decode(ver.stdout).trim().split("\n")[0] || undefined;
+      version = new TextDecoder().decode(ver.stdout).trim().split(/\r?\n/)[0]?.trim() || undefined;
     }
   } catch { version = undefined; }
 
@@ -137,12 +128,9 @@ export async function setup(): Promise<void> {
 }
 
 function findBrokerBinary(): string {
-  try {
-    const which = Bun.spawnSync(["which", "multiagents-broker"]);
-    const found = new TextDecoder().decode(which.stdout).trim();
-    if (found) return found;
-  } catch { /* ok */ }
-  const bun = path.join(os.homedir(), ".bun", "bin", "multiagents-broker");
-  if (fs.existsSync(bun)) return bun;
+  const fromPath = findExecutable("multiagents-broker");
+  if (fromPath) return fromPath;
+  const bun = resolveExecutablePath(path.join(os.homedir(), ".bun", "bin", "multiagents-broker"));
+  if (bun) return bun;
   return "multiagents-broker";
 }
