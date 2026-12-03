@@ -21,6 +21,7 @@ import type { PlanState } from "../shared/broker-client.ts";
 // --- Configuration ---
 
 const WEB_DASHBOARD_PORT = parseInt(process.env.MULTIAGENTS_WEB_PORT ?? "7900", 10);
+const WEB_DASHBOARD_HOST = process.env.MULTIAGENTS_WEB_HOST?.trim() || "127.0.0.1";
 const BROKER_PORT = resolveBrokerPort();
 const BROKER_URL = brokerUrl();
 const broker = new BrokerClient(BROKER_URL);
@@ -218,7 +219,7 @@ const indexHtml = Bun.file(fileURLToPath(new URL("./index.html", import.meta.url
 
 const server = Bun.serve({
   port: WEB_DASHBOARD_PORT,
-  hostname: "127.0.0.1",
+  hostname: WEB_DASHBOARD_HOST,
 
   async fetch(req, server) {
     const url = new URL(req.url);

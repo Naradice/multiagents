@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+mkdir -p "${HOME}/.multiagents"
+
+# Configure MCP servers inside the container (idempotent)
+multiagents install-mcp >/dev/null 2>&1 || true
+
+# Start the singleton broker daemon
+multiagents broker start >/dev/null 2>&1 || true
+
+# Start Web Dashboard in background (bound to MULTIAGENTS_WEB_HOST, published only to host 127.0.0.1)
+if [ "${MULTIAGENTS_START_DASHBOARD:-1}" = "1" ]; then
+  MULTIAGENTS_NO_OPEN=1 bun /opt/multiagents/dashboard/server.ts >/tmp/multiagents-dashboard.log 2>&1 &
+fi
+
+exec "$@"

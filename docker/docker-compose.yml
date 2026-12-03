@@ -1,0 +1,48 @@
+services:
+  sandbox:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        INSTALL_CLAUDE: "${INSTALL_CLAUDE:-1}"
+        INSTALL_CODEX: "${INSTALL_CODEX:-1}"
+    image: multiagents-sandbox:local
+    container_name: "${SANDBOX_NAME:-multiagents-sandbox}"
+    init: true
+    stdin_open: true
+    tty: true
+
+    # Hardening: drop all Linux capabilities and prevent privilege escalation
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: "${SANDBOX_MEM_LIMIT:-4g}"
+    cpus: "${SANDBOX_CPUS:-4}"
+
+    # Expose ONLY the single target project directory as /workspace
+    volumes:
+      - "${SANDBOX_PROJECT_DIR:?Set SANDBOX_PROJECT_DIR to the target project folder}:/workspace"
+      - multiagents_state:/home/agent/.multiagents
+
+    # Publish dashboard ONLY to host loopback (avoids colliding with host :7900)
+    ports:
+      - "127.0.0.1:${SANDBOX_WEB_PORT:-7990}:7900"
+
+    # Allows reaching host services like review_pipelines via http://host.docker.internal:8765
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    environment:
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
+      MULTIAGENTS_WEB_HOST: "0.0.0.0"
+      MULTIAGENTS_NO_OPEN: "1"
+      MULTIAGENTS_HANG_TIMEOUT_MS: "${MULTIAGENTS_HANG_TIMEOUT_MS:-900000}"
+      MULTIAGENTS_HANG_ACTION: "${MULTIAGENTS_HANG_ACTION:-kill}"
+      MULTIAGENTS_NUDGE: "${MULTIAGENTS_NUDGE:-0}"
+
+volumes:
+  multiagents_state:

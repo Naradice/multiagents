@@ -1,0 +1,7 @@
+.git
+node_modules
+.multiagents
+.e2e-test-workspace
+*.db
+*.sqlite3
+docker/.env
