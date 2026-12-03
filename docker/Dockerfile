@@ -30,7 +30,8 @@ RUN if [ "$INSTALL_CLAUDE" = "1" ]; then npm install -g @anthropic-ai/claude-cod
  && npm cache clean --force
 
 # Create non-root user (required by Claude Code --dangerously-skip-permissions)
-RUN useradd -m -s /bin/bash -u 1000 agent \
+# Note: oven/bun:1-debian already defines user `bun` with UID 1000, so let useradd pick a free UID.
+RUN useradd -m -s /bin/bash agent \
  && mkdir -p /opt/multiagents /workspace \
  && chown -R agent:agent /opt/multiagents /workspace
 
@@ -39,13 +40,28 @@ COPY --chown=agent:agent . /opt/multiagents
 
 USER agent
 ENV HOME=/home/agent
+ENV BUN_INSTALL=/home/agent/.bun
 ENV PATH="/home/agent/.bun/bin:/home/agent/.local/bin:${PATH}"
 
 WORKDIR /opt/multiagents
-RUN bun install --frozen-lockfile || bun install \
- && bun install -g /opt/multiagents \
- && sed -i 's/\r$//' /opt/multiagents/docker/entrypoint.sh \
- && chmod +x /opt/multiagents/docker/entrypoint.sh
+RUN (bun install --frozen-lockfile || bun install) \
+ && sed -i 's/\r$//' \
+      /opt/multiagents/docker/entrypoint.sh \
+      /opt/multiagents/cli.ts \
+      /opt/multiagents/broker.ts \
+      /opt/multiagents/server.ts \
+      /opt/multiagents/orchestrator/orchestrator-server.ts \
+ && chmod +x \
+      /opt/multiagents/docker/entrypoint.sh \
+      /opt/multiagents/cli.ts \
+      /opt/multiagents/broker.ts \
+      /opt/multiagents/server.ts \
+      /opt/multiagents/orchestrator/orchestrator-server.ts \
+ && mkdir -p /home/agent/.local/bin \
+ && ln -sf /opt/multiagents/cli.ts /home/agent/.local/bin/multiagents \
+ && ln -sf /opt/multiagents/broker.ts /home/agent/.local/bin/multiagents-broker \
+ && ln -sf /opt/multiagents/server.ts /home/agent/.local/bin/multiagents-server \
+ && ln -sf /opt/multiagents/orchestrator/orchestrator-server.ts /home/agent/.local/bin/multiagents-orch
 
 WORKDIR /workspace
 EXPOSE 7900
