@@ -6,6 +6,8 @@ FROM oven/bun:1-debian
 ARG DEBIAN_FRONTEND=noninteractive
 ARG INSTALL_CLAUDE=1
 ARG INSTALL_CODEX=1
+ARG INSTALL_AGY=1
+ARG INSTALL_GEMINI=0
 
 # Core runtime, git, Python, and Node.js 22 LTS (for Claude Code / Codex CLI)
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -24,9 +26,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && apt-get install -y --no-install-recommends nodejs \
   && rm -rf /var/lib/apt/lists/*
 
-# Install agent CLIs globally
+# Install npm-based agent CLIs globally
 RUN if [ "$INSTALL_CLAUDE" = "1" ]; then npm install -g @anthropic-ai/claude-code; fi \
  && if [ "$INSTALL_CODEX" = "1" ]; then npm install -g @openai/codex; fi \
+ && if [ "$INSTALL_GEMINI" = "1" ]; then npm install -g @google/gemini-cli; fi \
  && npm cache clean --force
 
 # Create non-root user (required by Claude Code --dangerously-skip-permissions)
@@ -42,11 +45,15 @@ USER agent
 ENV HOME=/home/agent
 ENV BUN_INSTALL=/home/agent/.bun
 ENV CLAUDE_CONFIG_DIR=/home/agent/.claude
-ENV PATH="/home/agent/.bun/bin:/home/agent/.local/bin:${PATH}"
+ENV NO_BROWSER=true
+ENV PATH="/home/agent/.bun/bin:/home/agent/.local/bin:/home/agent/.antigravity/bin:${PATH}"
+
+# Install Antigravity CLI (agy) when enabled
+RUN mkdir -p /home/agent/.claude /home/agent/.codex /home/agent/.gemini /home/agent/.multiagents /home/agent/.local/bin \
+ && if [ "$INSTALL_AGY" = "1" ]; then curl -fsSL https://antigravity.google/cli/install.sh | bash; fi
 
 WORKDIR /opt/multiagents
-RUN mkdir -p /home/agent/.claude /home/agent/.codex /home/agent/.multiagents \
- && (bun install --frozen-lockfile || bun install) \
+RUN (bun install --frozen-lockfile || bun install) \
  && sed -i 's/\r$//' \
       /opt/multiagents/docker/entrypoint.sh \
       /opt/multiagents/cli.ts \

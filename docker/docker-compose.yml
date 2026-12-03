@@ -6,6 +6,8 @@ services:
       args:
         INSTALL_CLAUDE: "${INSTALL_CLAUDE:-1}"
         INSTALL_CODEX: "${INSTALL_CODEX:-1}"
+        INSTALL_AGY: "${INSTALL_AGY:-1}"
+        INSTALL_GEMINI: "${INSTALL_GEMINI:-0}"
     image: multiagents-sandbox:local
     container_name: "${SANDBOX_NAME:-multiagents-sandbox}"
     init: true
@@ -28,6 +30,7 @@ services:
       - multiagents_state:/home/agent/.multiagents
       - claude_auth:/home/agent/.claude
       - codex_auth:/home/agent/.codex
+      - gemini_auth:/home/agent/.gemini
 
     # Publish dashboard ONLY to host loopback (avoids colliding with host :7900)
     ports:
@@ -39,6 +42,7 @@ services:
 
     environment:
       CLAUDE_CONFIG_DIR: "/home/agent/.claude"
+      NO_BROWSER: "true"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
@@ -52,3 +56,4 @@ volumes:
   multiagents_state:
   claude_auth:
   codex_auth:
+  gemini_auth:

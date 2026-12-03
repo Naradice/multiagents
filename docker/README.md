@@ -16,7 +16,7 @@ Windows ホストの他フォルダを隔離した状態で `multiagents`（Brok
    cd C:\AIWS\tools\multiagents
    .\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project -Rebuild
    ```
-3. **初回だけ**コンテナ内でサブスク認証を通す（認証情報は Docker ボリューム `claude_auth` / `codex_auth` に永続化され、2回目以降は再ログイン不要です）：
+3. **初回だけ**コンテナ内でサブスク認証を通す（認証情報は Docker ボリューム `claude_auth` / `codex_auth` / `gemini_auth` に永続化され、2回目以降は再ログイン不要です）：
    ```bash
    # Claude Code（Pro / Max サブスク）
    claude
@@ -25,7 +25,15 @@ Windows ホストの他フォルダを隔離した状態で `multiagents`（Brok
    # Codex CLI（ChatGPT Plus / Pro サブスク）
    codex login --device-auth
    # → 表示された URL とデバイスコードを Windows ブラウザで入力
+
+   # Antigravity CLI（個人 Google AI Pro / Ultra 等）
+   agy
+   # → 表示された認可 URL を Windows ブラウザで開いて承認し、コードを貼り付け
    ```
+
+> **会社環境で Gemini CLI (`@google/gemini-cli`) も入れる場合（オプション）**：
+> `$env:INSTALL_GEMINI = "1"`（または `docker/.env` に `INSTALL_GEMINI=1`）を設定して `-Rebuild` してください。
+> 初回ログインはコンテナ内で `gemini` を起動し、表示された OAuth URL をブラウザで開いた後、リダイレクト先の `http://localhost:...` URL を別ターミナルからコンテナ内で `curl "<URL>"` すると認証完了します（認証は `gemini_auth` ボリュームに永続化されます）。
 4. 確認・利用：
    ```bash
    multiagents status

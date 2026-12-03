@@ -6,7 +6,7 @@ set -euo pipefail
 [ -z "${OPENAI_API_KEY:-}" ] && unset OPENAI_API_KEY
 [ -z "${GEMINI_API_KEY:-}" ] && unset GEMINI_API_KEY
 
-mkdir -p "${HOME}/.multiagents" "${HOME}/.claude" "${HOME}/.codex"
+mkdir -p "${HOME}/.multiagents" "${HOME}/.claude" "${HOME}/.codex" "${HOME}/.gemini"
 
 # Configure MCP servers inside the container (idempotent)
 multiagents install-mcp >/dev/null 2>&1 || true
