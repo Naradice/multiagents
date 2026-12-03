@@ -21,10 +21,13 @@ services:
     mem_limit: "${SANDBOX_MEM_LIMIT:-4g}"
     cpus: "${SANDBOX_CPUS:-4}"
 
-    # Expose ONLY the single target project directory as /workspace
+    # Expose ONLY the single target project directory as /workspace.
+    # Named volumes persist Broker state and Claude/Codex subscription logins across restarts.
     volumes:
       - "${SANDBOX_PROJECT_DIR:?Set SANDBOX_PROJECT_DIR to the target project folder}:/workspace"
       - multiagents_state:/home/agent/.multiagents
+      - claude_auth:/home/agent/.claude
+      - codex_auth:/home/agent/.codex
 
     # Publish dashboard ONLY to host loopback (avoids colliding with host :7900)
     ports:
@@ -35,6 +38,7 @@ services:
       - "host.docker.internal:host-gateway"
 
     environment:
+      CLAUDE_CONFIG_DIR: "/home/agent/.claude"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
@@ -46,3 +50,5 @@ services:
 
 volumes:
   multiagents_state:
+  claude_auth:
+  codex_auth:

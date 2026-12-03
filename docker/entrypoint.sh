@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mkdir -p "${HOME}/.multiagents"
+# Unset empty API key env vars so Claude Code / Codex CLI cleanly use subscription OAuth login.
+[ -z "${ANTHROPIC_API_KEY:-}" ] && unset ANTHROPIC_API_KEY
+[ -z "${OPENAI_API_KEY:-}" ] && unset OPENAI_API_KEY
+[ -z "${GEMINI_API_KEY:-}" ] && unset GEMINI_API_KEY
+
+mkdir -p "${HOME}/.multiagents" "${HOME}/.claude" "${HOME}/.codex"
 
 # Configure MCP servers inside the container (idempotent)
 multiagents install-mcp >/dev/null 2>&1 || true

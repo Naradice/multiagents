@@ -41,10 +41,12 @@ COPY --chown=agent:agent . /opt/multiagents
 USER agent
 ENV HOME=/home/agent
 ENV BUN_INSTALL=/home/agent/.bun
+ENV CLAUDE_CONFIG_DIR=/home/agent/.claude
 ENV PATH="/home/agent/.bun/bin:/home/agent/.local/bin:${PATH}"
 
 WORKDIR /opt/multiagents
-RUN (bun install --frozen-lockfile || bun install) \
+RUN mkdir -p /home/agent/.claude /home/agent/.codex /home/agent/.multiagents \
+ && (bun install --frozen-lockfile || bun install) \
  && sed -i 's/\r$//' \
       /opt/multiagents/docker/entrypoint.sh \
       /opt/multiagents/cli.ts \
