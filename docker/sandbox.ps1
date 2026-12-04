@@ -117,6 +117,12 @@ function Import-EnvFallback([string]$VarName) {
 }
 
 $gcpProject = Import-EnvFallback "GOOGLE_CLOUD_PROJECT"
+if (-not $gcpProject) {
+  $gcpProject = Import-EnvFallback "GOOGLE_CLOUD_PROJECT_ID"
+  if ($gcpProject) {
+    [Environment]::SetEnvironmentVariable("GOOGLE_CLOUD_PROJECT", $gcpProject, "Process")
+  }
+}
 $null = Import-EnvFallback "GOOGLE_CLOUD_LOCATION"
 if ($gcpProject) {
   Write-Host "Forwarding GOOGLE_CLOUD_PROJECT=$gcpProject" -ForegroundColor DarkCyan
