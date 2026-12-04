@@ -423,6 +423,13 @@ function agentEnv(identity: AgentIdentity): Record<string, string | undefined> {
   // A Claude Code parent marks its environment; a child session must not look nested.
   delete env.CLAUDECODE;
   delete env.CLAUDE_CODE_ENTRYPOINT;
+  // Empty-string API keys (e.g. from Docker Compose or .env) make headless CLIs
+  // treat them as invalid external keys instead of using subscription OAuth login.
+  for (const key of ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"] as const) {
+    if (env[key] !== undefined && !env[key]!.trim()) {
+      delete env[key];
+    }
+  }
   return env;
 }
 
