@@ -10,6 +10,9 @@ services:
         INSTALL_GEMINI: "${INSTALL_GEMINI:-0}"
     image: multiagents-sandbox:local
     container_name: "${SANDBOX_NAME:-multiagents-sandbox}"
+    # Pin hostname so Gemini CLI's FileTokenStorage (which salts its encryption key with os.hostname())
+    # can decrypt saved OAuth tokens in gemini_auth across container recreations.
+    hostname: "${SANDBOX_HOSTNAME:-multiagents-sandbox}"
     init: true
     stdin_open: true
     tty: true

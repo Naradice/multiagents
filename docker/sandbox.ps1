@@ -85,6 +85,43 @@ if ($MemLimit) {
   $env:SANDBOX_MEM_LIMIT = $MemLimit
 }
 
+# Resolve optional GCP/Gemini env vars from process -> Windows User/Machine env -> docker/.env -> ~/.gemini/.env
+# (Docker Compose value-less `- VAR` only reads process env, not .env files.)
+function Import-EnvFallback([string]$VarName) {
+  $cur = [Environment]::GetEnvironmentVariable($VarName, "Process")
+  if ($cur) { return $cur }
+  foreach ($scope in @("User", "Machine")) {
+    $val = [Environment]::GetEnvironmentVariable($VarName, $scope)
+    if ($val) {
+      [Environment]::SetEnvironmentVariable($VarName, $val, "Process")
+      return $val
+    }
+  }
+  $envFiles = @(
+    (Join-Path $PSScriptRoot ".env"),
+    (Join-Path $env:USERPROFILE ".gemini\.env")
+  )
+  foreach ($f in $envFiles) {
+    if (-not (Test-Path -LiteralPath $f)) { continue }
+    foreach ($line in (Get-Content -LiteralPath $f -ErrorAction SilentlyContinue)) {
+      if ($line -match "^\s*(?:export\s+)?$([regex]::Escape($VarName))\s*=\s*(.+?)\s*$") {
+        $val = $Matches[1].Trim().Trim('"').Trim("'")
+        if ($val) {
+          [Environment]::SetEnvironmentVariable($VarName, $val, "Process")
+          return $val
+        }
+      }
+    }
+  }
+  return $null
+}
+
+$gcpProject = Import-EnvFallback "GOOGLE_CLOUD_PROJECT"
+$null = Import-EnvFallback "GOOGLE_CLOUD_LOCATION"
+if ($gcpProject) {
+  Write-Host "Forwarding GOOGLE_CLOUD_PROJECT=$gcpProject" -ForegroundColor DarkCyan
+}
+
 # Generate a per-launch random token for the Web Dashboard API/WebSocket unless already provided.
 if (-not $env:MULTIAGENTS_DASHBOARD_TOKEN) {
   $bytes = New-Object byte[] 24
