@@ -48,11 +48,13 @@ services:
       # to upgrade CLIs). Left commented out by default so update availability stays visible;
       # uncomment to silence the "Auto-update failed: no write permission to npm prefix" warning.
       # - DISABLE_AUTOUPDATER=1
-      # Forward API keys ONLY if defined on the host (never set empty strings like `=""`,
+      # Forward API keys & GCP project ONLY if defined on the host (never set empty strings like `=""`,
       # which makes headless `claude -p` fail with "Invalid API key · Fix external API key").
       - ANTHROPIC_API_KEY
       - OPENAI_API_KEY
       - GEMINI_API_KEY
+      - GOOGLE_CLOUD_PROJECT
+      - GOOGLE_CLOUD_LOCATION
       - MULTIAGENTS_WEB_HOST=0.0.0.0
       - MULTIAGENTS_NO_OPEN=1
       - MULTIAGENTS_HANG_TIMEOUT_MS=${MULTIAGENTS_HANG_TIMEOUT_MS:-900000}

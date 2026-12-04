@@ -33,7 +33,8 @@ Windows ホストの他フォルダを隔離した状態で `multiagents`（Brok
 
 > **会社環境で Gemini CLI (`@google/gemini-cli`) も入れる場合（オプション）**：
 > `$env:INSTALL_GEMINI = "1"`（または `docker/.env` に `INSTALL_GEMINI=1`）を設定して `-Rebuild` してください。
-> 初回ログインはコンテナ内で `gemini` を起動し、表示された OAuth URL をブラウザで開いた後、リダイレクト先の `http://localhost:...` URL を別ターミナルからコンテナ内で `curl "<URL>"` すると認証完了します（認証は `gemini_auth` ボリュームに永続化されます）。
+> 法人向け Gemini Code Assist を利用する場合は、ホストの環境変数（または `docker/.env`）に `GOOGLE_CLOUD_PROJECT`（必要なら `GOOGLE_CLOUD_LOCATION` も）を設定すると自動でコンテナへ引き継がれます。
+> 初回ログインはコンテナ内で `gemini` を起動（必要なら `/auth` で「Login with Google」を選択）し、表示された OAuth URL をブラウザで開いた後、リダイレクト先の `http://localhost:...` URL を別ターミナルからコンテナ内で `curl "<URL>"` すると認証完了します（認証は `gemini_auth` ボリュームに永続化されます）。
 4. 確認・利用：
    ```bash
    multiagents status

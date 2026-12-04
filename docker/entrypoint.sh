@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Unset empty API key env vars so Claude Code / Codex CLI cleanly use subscription OAuth login.
+# Unset empty API key / GCP project env vars so CLIs cleanly use subscription OAuth login.
 [ -z "${ANTHROPIC_API_KEY:-}" ] && unset ANTHROPIC_API_KEY
 [ -z "${OPENAI_API_KEY:-}" ] && unset OPENAI_API_KEY
 [ -z "${GEMINI_API_KEY:-}" ] && unset GEMINI_API_KEY
+[ -z "${GOOGLE_CLOUD_PROJECT:-}" ] && unset GOOGLE_CLOUD_PROJECT
+[ -z "${GOOGLE_CLOUD_LOCATION:-}" ] && unset GOOGLE_CLOUD_LOCATION
 
 mkdir -p "${HOME}/.multiagents" "${HOME}/.claude" "${HOME}/.codex" "${HOME}/.gemini"
 
