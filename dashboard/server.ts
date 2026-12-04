@@ -15,6 +15,7 @@ import { BrokerClient } from "../shared/broker-client.ts";
 import { DASHBOARD_REFRESH } from "../shared/constants.ts";
 import { resolveBrokerPort, brokerUrl } from "../shared/broker-url.ts";
 import { deleteAgentTemplate, loadAgentTemplates, upsertAgentTemplate, type TemplateUpsertInput } from "../shared/templates.ts";
+import { TeamRunner, type LaunchSessionRequest } from "../orchestrator/team-runner.ts";
 import type { Session, Slot, Peer, Message, GuardrailState, FileLock, FileOwnership } from "../shared/types.ts";
 import type { PlanState } from "../shared/broker-client.ts";
 
@@ -25,6 +26,8 @@ const WEB_DASHBOARD_HOST = process.env.MULTIAGENTS_WEB_HOST?.trim() || "127.0.0.
 const BROKER_PORT = resolveBrokerPort();
 const BROKER_URL = brokerUrl();
 const broker = new BrokerClient(BROKER_URL);
+const teamRunner = new TeamRunner(broker);
+const DEFAULT_PROJECT_DIR = process.env.MULTIAGENTS_DEFAULT_PROJECT_DIR?.trim() || process.cwd();
 
 // --- Session resolution (same logic as TUI) ---
 
@@ -246,12 +249,61 @@ const server = Bun.serve({
     }
 
     // API: list sessions
-    if (url.pathname === "/api/sessions") {
+    if (url.pathname === "/api/sessions" && req.method === "GET") {
       try {
         const sessions = await broker.listSessions();
         return Response.json(sessions);
       } catch {
         return Response.json([]);
+      }
+    }
+
+    // API: detect available agent CLIs & default project dir for session launcher
+    if (url.pathname === "/api/agents/available" && req.method === "GET") {
+      const agents = await teamRunner.detectAvailableAgents();
+      return Response.json({ default_project_dir: DEFAULT_PROJECT_DIR, agents });
+    }
+
+    // API: launch a new team session directly from the dashboard
+    if (url.pathname === "/api/sessions/create" && req.method === "POST") {
+      try {
+        const body = await req.json() as LaunchSessionRequest;
+        const result = await teamRunner.launchSession(body);
+        sessionId = result.session_id;
+        userPinnedSession = true;
+        await startPolling();
+        return Response.json({ ok: true, ...result }, { status: 201 });
+      } catch (e) {
+        return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 400 });
+      }
+    }
+
+    // API: stop a running session and archive it
+    if (url.pathname === "/api/sessions/stop" && req.method === "POST") {
+      try {
+        const body = await req.json() as { session_id?: string };
+        const targetId = body.session_id || sessionId;
+        if (!targetId) return Response.json({ error: "session_id required" }, { status: 400 });
+        const result = await teamRunner.stopSession(targetId);
+        await startPolling();
+        return Response.json({ ok: true, session_id: targetId, ...result });
+      } catch (e) {
+        return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });
+      }
+    }
+
+    // API: send a direct or broadcast message from the dashboard user
+    if (url.pathname === "/api/messages/send" && req.method === "POST") {
+      try {
+        const body = await req.json() as { session_id?: string; to_slot_id?: number; text?: string };
+        const targetSession = body.session_id || sessionId;
+        if (!targetSession) return Response.json({ error: "session_id required" }, { status: 400 });
+        const result = await teamRunner.sendMessage(targetSession, body.text ?? "", {
+          ...(body.to_slot_id !== undefined ? { to_slot_id: Number(body.to_slot_id) } : {}),
+        });
+        return Response.json({ ok: true, ...result });
+      } catch (e) {
+        return Response.json({ error: e instanceof Error ? e.message : String(e) }, { status: 400 });
       }
     }
 
@@ -382,3 +434,11 @@ if (!process.env.MULTIAGENTS_NO_OPEN) {
     }
   } catch { /* non-critical */ }
 }
+
+function shutdownDashboard() {
+  teamRunner.shutdownAll();
+  server.stop();
+  process.exit(0);
+}
+process.on("SIGINT", shutdownDashboard);
+process.on("SIGTERM", shutdownDashboard);

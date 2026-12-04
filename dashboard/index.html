@@ -385,6 +385,78 @@
     .tpl-status.ok { color: var(--green); }
     .tpl-status.err { color: var(--red); }
 
+    /* --- Session Launcher Modal & Message Composer --- */
+    .modal-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.65);
+      z-index: 120;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-overlay.open { display: flex; }
+    .modal-box {
+      width: 100%;
+      max-width: 780px;
+      max-height: 90vh;
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px 20px;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.6);
+    }
+    .modal-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-title { font-size: 15px; font-weight: 600; }
+    .cli-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+    .cli-pill {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--surface2);
+      color: var(--text-dim);
+    }
+    .cli-pill.ok { color: var(--green); border-color: rgba(63, 185, 80, 0.45); }
+    .cli-pill.no { color: var(--text-muted); opacity: 0.7; }
+    .launch-agent-row {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+    }
+    .launch-agent-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-dim);
+    }
+    .msg-send-bar {
+      display: flex;
+      gap: 8px;
+      margin-top: 10px;
+      align-items: center;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .msg-send-bar select { width: auto; min-width: 150px; max-width: 220px; }
+    .msg-send-bar input { flex: 1; }
+
     /* --- Mobile --- */
     @media (max-width: 768px) {
       .agents-grid { grid-template-columns: 1fr; }
@@ -404,6 +476,8 @@
         <span class="conn-dot" id="conn-dot"></span>
         <span class="header-title">multiagents</span>
         <span class="header-session" id="session-name" title="Click to switch sessions">connecting... &#9662;</span>
+        <button id="btn-new-session" class="tpl-btn primary" title="Launch a new team session from the browser">+ New Session</button>
+        <button id="btn-stop-session" class="tpl-btn danger" style="display:none" title="Stop agents and archive this session">Stop Session</button>
       </div>
       <div class="header-right">
         <span id="session-status-badge" class="badge" style="display:none"></span>
@@ -427,7 +501,16 @@
     <!-- Tab panels -->
     <div class="main" id="main">
       <div id="panel-agents"></div>
-      <div id="panel-messages" class="hidden"></div>
+      <div id="panel-messages" class="hidden">
+        <div id="msg-feed-wrap"></div>
+        <form id="msg-send-bar" class="msg-send-bar">
+          <select id="msg-target" class="tpl-select">
+            <option value="">Broadcast to all</option>
+          </select>
+          <input id="msg-input" class="tpl-input" type="text" placeholder="Send instruction or reply to agents..." autocomplete="off" />
+          <button type="submit" class="tpl-btn primary">Send</button>
+        </form>
+      </div>
       <div id="panel-plan" class="hidden"></div>
       <div id="panel-knowledge" class="hidden"></div>
       <div id="panel-files" class="hidden"></div>
@@ -441,6 +524,45 @@
     <div class="picker">
       <input class="picker-search" id="picker-search" type="text" placeholder="Search sessions..." autocomplete="off" />
       <div class="picker-list" id="picker-list"></div>
+    </div>
+  </div>
+
+  <!-- New Session Launcher Modal -->
+  <div class="modal-overlay" id="launch-modal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <span class="modal-title">Launch New Team Session</span>
+        <button id="btn-close-launch" class="tpl-btn">Close</button>
+      </div>
+      <div id="launch-cli-pills" class="cli-pills"></div>
+      <form id="launch-form">
+        <div class="tpl-row">
+          <div class="tpl-field">
+            <label for="launch-session-name">Session Name *</label>
+            <input id="launch-session-name" class="tpl-input" required placeholder="e.g. feature-auth" />
+          </div>
+          <div class="tpl-field">
+            <label for="launch-project-dir">Project Directory *</label>
+            <input id="launch-project-dir" class="tpl-input" required placeholder="/workspace" />
+          </div>
+        </div>
+        <div class="tpl-field">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <label style="margin:0">Team Members *</label>
+            <button type="button" id="btn-add-launch-agent" class="tpl-btn">+ Add Agent</button>
+          </div>
+          <div id="launch-agents-list"></div>
+        </div>
+        <div class="tpl-field">
+          <label for="launch-plan">Plan Items (optional, one per line)</label>
+          <textarea id="launch-plan" class="tpl-textarea" style="min-height:54px" placeholder="Implement feature&#10;Review code&#10;Run tests"></textarea>
+        </div>
+        <div class="tpl-actions" style="justify-content:flex-end">
+          <button type="button" id="btn-cancel-launch" class="tpl-btn">Cancel</button>
+          <button type="submit" id="btn-submit-launch" class="tpl-btn primary">Launch Team</button>
+        </div>
+        <div id="launch-status" class="tpl-status"></div>
+      </form>
     </div>
   </div>
 
@@ -583,6 +705,11 @@
       const name = document.getElementById("session-name");
       name.textContent = (state.session?.name ?? state.sessionId ?? "no session") + " \u25BE";
 
+      const stopBtn = document.getElementById("btn-stop-session");
+      if (stopBtn) {
+        stopBtn.style.display = (state.sessionId && !isArchived && !complete) ? "" : "none";
+      }
+
       // Status badge
       const statusBadge = document.getElementById("session-status-badge");
       if (isArchived) {
@@ -708,10 +835,24 @@
 
     // --- Messages panel ---
 
+    let lastTargetSlotsKey = "";
+
     function renderMessages() {
-      const el = document.getElementById("panel-messages");
+      const wrap = document.getElementById("msg-feed-wrap");
+      const targetSel = document.getElementById("msg-target");
+      if (targetSel) {
+        const key = state.slots.map(s => `${s.id}:${s.display_name || ""}`).join("|");
+        if (key !== lastTargetSlotsKey) {
+          lastTargetSlotsKey = key;
+          const prev = targetSel.value;
+          targetSel.innerHTML = `<option value="">Broadcast to all</option>` +
+            state.slots.map(s => `<option value="${s.id}">${esc(s.display_name ?? `Slot ${s.id}`)} (${esc(s.role ?? s.agent_type)})</option>`).join("");
+          targetSel.value = prev;
+        }
+      }
+
       if (!state.messages.length) {
-        el.innerHTML = '<div class="empty"><div class="empty-icon">~</div>No messages yet</div>';
+        wrap.innerHTML = '<div class="empty"><div class="empty-icon">~</div>No messages yet</div>';
         return;
       }
       const slotMap = new Map(state.slots.map(s => [s.id, s]));
@@ -729,11 +870,11 @@
           <span class="msg-text">${esc(text)}</span>
         </div>`;
       }).join("");
-      el.innerHTML = `<div class="card"><div class="msg-feed">${html}</div></div>`;
+      wrap.innerHTML = `<div class="card"><div class="msg-feed">${html}</div></div>`;
 
       // Auto-scroll to bottom
       if (autoScroll) {
-        const feed = el.querySelector(".msg-feed");
+        const feed = wrap.querySelector(".msg-feed");
         if (feed) feed.scrollTop = feed.scrollHeight;
       }
     }
@@ -1115,7 +1256,8 @@
           <div>
             <div class="tpl-toolbar">
               <input id="tpl-search" class="tpl-input tpl-search" type="text" placeholder="Filter templates by name, role, tag..." value="${esc(templateFilter)}" />
-              <button id="tpl-copy-selected" class="tpl-btn primary" ${selectedValid.length ? "" : "disabled"}>Copy Team Prompt (${selectedValid.length})</button>
+              <button id="tpl-launch-selected" class="tpl-btn primary" ${selectedValid.length ? "" : "disabled"}>Launch Selected (${selectedValid.length})</button>
+              <button id="tpl-copy-selected" class="tpl-btn" ${selectedValid.length ? "" : "disabled"}>Copy Prompt (${selectedValid.length})</button>
               <button id="tpl-new" class="tpl-btn">+ New</button>
             </div>
             <div class="tpl-list">${cardsHtml}</div>
@@ -1206,6 +1348,11 @@
         editingTemplateId = null;
         templateStatus = { text: "", ok: true };
         renderTemplates();
+      });
+
+      document.getElementById("tpl-launch-selected")?.addEventListener("click", () => {
+        const ids = [...selectedTemplateIds].filter(id => templates.some(t => t.id === id));
+        if (ids.length) openLaunchModal(ids);
       });
 
       document.getElementById("tpl-copy-selected")?.addEventListener("click", () => {
@@ -1309,6 +1456,237 @@
         }
       });
     }
+
+    // --- Session Launcher Modal & Direct Messaging ---
+    let availableClis = [];
+    let defaultProjectDir = "";
+    let launchRows = [];
+
+    function defaultCliType() {
+      const firstOk = availableClis.find(c => c.available);
+      return firstOk ? firstOk.type : "claude";
+    }
+
+    function createLaunchRow(templateId = "") {
+      return {
+        template_id: templateId,
+        agent_type: defaultCliType(),
+        name: "",
+        role: "Software Engineer",
+        role_description: "",
+        initial_task: "",
+      };
+    }
+
+    async function openLaunchModal(preselectTemplateIds = []) {
+      const modal = document.getElementById("launch-modal");
+      const statusEl = document.getElementById("launch-status");
+      statusEl.textContent = "";
+      statusEl.className = "tpl-status";
+      modal.classList.add("open");
+
+      await loadTemplates();
+      try {
+        const res = await fetch("/api/agents/available");
+        if (res.ok) {
+          const data = await res.json();
+          availableClis = data.agents || [];
+          defaultProjectDir = data.default_project_dir || "";
+        }
+      } catch {}
+
+      const dirInput = document.getElementById("launch-project-dir");
+      if (!dirInput.value.trim()) dirInput.value = defaultProjectDir || "/workspace";
+
+      document.getElementById("launch-cli-pills").innerHTML = availableClis.map(c =>
+        `<span class="cli-pill ${c.available ? "ok" : "no"}">${c.available ? "✔" : "✗"} ${esc(c.type)}${c.version ? ` (${esc(truncate(c.version, 24))})` : ""}</span>`
+      ).join("");
+
+      if (preselectTemplateIds.length > 0) {
+        launchRows = preselectTemplateIds.map(id => createLaunchRow(id));
+      } else if (launchRows.length === 0) {
+        launchRows = [createLaunchRow(templates[0]?.id || "")];
+      }
+      renderLaunchRows();
+    }
+
+    function closeLaunchModal() {
+      document.getElementById("launch-modal").classList.remove("open");
+    }
+
+    function renderLaunchRows() {
+      const container = document.getElementById("launch-agents-list");
+      container.innerHTML = launchRows.map((row, idx) => {
+        const tpl = row.template_id ? templates.find(t => t.id === row.template_id) : null;
+        const tplOptions = `<option value="">(Custom agent)</option>` +
+          templates.map(t => `<option value="${esc(t.id)}" ${row.template_id === t.id ? "selected" : ""}>Template: ${esc(t.name)} [${esc(t.agent_type)} / ${esc(t.role)}]</option>`).join("");
+        const cliOptions = ["claude", "codex", "antigravity", "gemini"].map(c =>
+          `<option value="${c}" ${(row.agent_type || "claude") === c ? "selected" : ""}>${c}</option>`
+        ).join("");
+        return `<div class="launch-agent-row" data-row-idx="${idx}">
+          <div class="launch-agent-head">
+            <span>Agent #${idx + 1}${tpl ? ` — using template "${esc(tpl.id)}"` : ""}</span>
+            ${launchRows.length > 1 ? `<button type="button" class="tpl-btn danger" data-remove-row="${idx}">Remove</button>` : ""}
+          </div>
+          <div class="tpl-field">
+            <label>Specialist Template (optional)</label>
+            <select class="tpl-select" data-field="template_id" data-idx="${idx}">${tplOptions}</select>
+          </div>
+          ${tpl ? `
+            <div class="tpl-field">
+              <label>Initial Task * (template supplies CLI=${esc(tpl.agent_type)}, Name=${esc(tpl.name)}, Role=${esc(tpl.role)})</label>
+              <textarea class="tpl-textarea" style="min-height:54px" required data-field="initial_task" data-idx="${idx}" placeholder="Describe the specific task & acceptance criteria...">${esc(row.initial_task)}</textarea>
+            </div>
+          ` : `
+            <div class="tpl-row">
+              <div class="tpl-field">
+                <label>CLI *</label>
+                <select class="tpl-select" data-field="agent_type" data-idx="${idx}">${cliOptions}</select>
+              </div>
+              <div class="tpl-field">
+                <label>Display Name *</label>
+                <input class="tpl-input" required data-field="name" data-idx="${idx}" placeholder="e.g. Engineer" value="${esc(row.name)}" />
+              </div>
+            </div>
+            <div class="tpl-row">
+              <div class="tpl-field">
+                <label>Role *</label>
+                <input class="tpl-input" required data-field="role" data-idx="${idx}" placeholder="Software Engineer" value="${esc(row.role)}" />
+              </div>
+              <div class="tpl-field">
+                <label>Role Description *</label>
+                <input class="tpl-input" required data-field="role_description" data-idx="${idx}" placeholder="Focus, stack, constraints..." value="${esc(row.role_description)}" />
+              </div>
+            </div>
+            <div class="tpl-field">
+              <label>Initial Task *</label>
+              <textarea class="tpl-textarea" style="min-height:54px" required data-field="initial_task" data-idx="${idx}" placeholder="Describe the specific task & acceptance criteria...">${esc(row.initial_task)}</textarea>
+            </div>
+          `}
+        </div>`;
+      }).join("");
+
+      container.querySelectorAll("[data-field]").forEach(el => {
+        const handler = (e) => {
+          const i = Number(e.target.dataset.idx);
+          const field = e.target.dataset.field;
+          launchRows[i][field] = e.target.value;
+          if (field === "template_id") renderLaunchRows();
+        };
+        el.addEventListener(el.tagName === "SELECT" ? "change" : "input", handler);
+      });
+
+      container.querySelectorAll("[data-remove-row]").forEach(el => {
+        el.addEventListener("click", () => {
+          launchRows.splice(Number(el.dataset.removeRow), 1);
+          renderLaunchRows();
+        });
+      });
+    }
+
+    document.getElementById("btn-new-session")?.addEventListener("click", () => openLaunchModal());
+    document.getElementById("btn-close-launch")?.addEventListener("click", closeLaunchModal);
+    document.getElementById("btn-cancel-launch")?.addEventListener("click", closeLaunchModal);
+    document.getElementById("launch-modal")?.addEventListener("click", (e) => {
+      if (e.target.id === "launch-modal") closeLaunchModal();
+    });
+    document.getElementById("btn-add-launch-agent")?.addEventListener("click", () => {
+      launchRows.push(createLaunchRow(""));
+      renderLaunchRows();
+    });
+
+    document.getElementById("launch-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const statusEl = document.getElementById("launch-status");
+      const submitBtn = document.getElementById("btn-submit-launch");
+      const sessionName = document.getElementById("launch-session-name").value.trim();
+      const projectDir = document.getElementById("launch-project-dir").value.trim();
+      const planLines = parseLines(document.getElementById("launch-plan").value).map(label => ({ label }));
+
+      const agents = launchRows.map(r => r.template_id
+        ? { template_id: r.template_id, initial_task: r.initial_task.trim() }
+        : {
+            agent_type: r.agent_type,
+            name: r.name.trim(),
+            role: r.role.trim(),
+            role_description: r.role_description.trim(),
+            initial_task: r.initial_task.trim(),
+          }
+      );
+
+      submitBtn.disabled = true;
+      statusEl.className = "tpl-status";
+      statusEl.textContent = "Launching agents (this may take a few seconds)...";
+      try {
+        const res = await fetch("/api/sessions/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_name: sessionName,
+            project_dir: projectDir,
+            agents,
+            ...(planLines.length ? { plan: planLines } : {}),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Failed to launch session");
+        closeLaunchModal();
+        launchRows = [];
+        document.getElementById("launch-session-name").value = "";
+        document.getElementById("launch-plan").value = "";
+        activeTab = "agents";
+        document.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+        document.querySelector('[data-tab="agents"]')?.classList.add("active");
+        showPanel("agents");
+      } catch (err) {
+        statusEl.className = "tpl-status err";
+        statusEl.textContent = String(err.message || err);
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+
+    document.getElementById("btn-stop-session")?.addEventListener("click", async () => {
+      if (!state?.sessionId) return;
+      if (!confirm(`Stop all agents and archive session "${state.session?.name || state.sessionId}"?`)) return;
+      try {
+        await fetch("/api/sessions/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: state.sessionId }),
+        });
+      } catch {}
+    });
+
+    document.getElementById("msg-send-bar")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!state?.sessionId) return;
+      const input = document.getElementById("msg-input");
+      const target = document.getElementById("msg-target").value;
+      const text = input.value.trim();
+      if (!text) return;
+      input.disabled = true;
+      try {
+        const res = await fetch("/api/messages/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: state.sessionId,
+            text,
+            ...(target ? { to_slot_id: Number(target) } : {}),
+          }),
+        });
+        if (res.ok) input.value = "";
+      } finally {
+        input.disabled = false;
+        input.focus();
+      }
+    });
+
+    // Global Escape also closes launch modal
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeLaunchModal();
+    });
 
     // --- Boot ---
     connectWs();

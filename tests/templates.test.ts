@@ -214,10 +214,28 @@ describe("dashboard /api/templates HTTP CRUD", () => {
       }
       expect(ready).toBe(true);
 
-      // HTML includes Templates tab
+      // HTML includes Templates tab, New Session modal, and message send bar
       const html = await (await fetch(`${baseUrl}/`)).text();
       expect(html).toContain('data-tab="templates"');
       expect(html).toContain('id="panel-templates"');
+      expect(html).toContain('id="btn-new-session"');
+      expect(html).toContain('id="launch-modal"');
+      expect(html).toContain('id="msg-send-bar"');
+
+      // GET /api/agents/available returns default_project_dir and 4 CLI entries
+      const availRes = await fetch(`${baseUrl}/api/agents/available`);
+      expect(availRes.status).toBe(200);
+      const availBody = await availRes.json() as any;
+      expect(typeof availBody.default_project_dir).toBe("string");
+      expect(availBody.agents.map((a: any) => a.type)).toEqual(["claude", "codex", "antigravity", "gemini"]);
+
+      // POST /api/sessions/create validates empty agents cleanly (400)
+      const badCreate = await fetch(`${baseUrl}/api/sessions/create`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_name: "demo", project_dir: dir, agents: [] }),
+      });
+      expect(badCreate.status).toBe(400);
 
       // POST create
       const postRes = await fetch(`${baseUrl}/api/templates`, {
