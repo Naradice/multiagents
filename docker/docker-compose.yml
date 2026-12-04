@@ -43,6 +43,11 @@ services:
     environment:
       CLAUDE_CONFIG_DIR: "/home/agent/.claude"
       NO_BROWSER: "true"
+      # Claude Code is installed globally as root, so the non-root `agent` user cannot
+      # self-update it inside the container (by design — rebuild the image with `-Rebuild`
+      # to upgrade CLIs). Left commented out by default so update availability stays visible;
+      # uncomment to silence the "Auto-update failed: no write permission to npm prefix" warning.
+      # DISABLE_AUTOUPDATER: "1"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
