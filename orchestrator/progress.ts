@@ -15,8 +15,8 @@ import { formatDuration, formatTime, safeJsonParse } from "../shared/utils.ts";
 /** Health state for a single agent. */
 export type HealthState = "healthy" | "slow" | "stuck" | "crashed";
 
-/** Additional health state for slots that haven't connected yet. */
-export type ExtendedHealthState = HealthState | "starting";
+/** Additional health state for slots that haven't connected yet or finished normally. */
+export type ExtendedHealthState = HealthState | "starting" | "completed";
 
 /** Status for a single agent in the team. */
 export interface AgentStatus {
@@ -65,7 +65,14 @@ const STARTUP_GRACE_MS = 90_000; // 90 seconds — covers MCP init, broker regis
  * orchestrator LLM to panic and delete slots, destroying the session.
  */
 export function assessHealth(slot: Slot): ExtendedHealthState {
+  const taskState = (slot as any).task_state as string | undefined;
+
   if (slot.status === "disconnected") {
+    // Agents that completed their work (approved or released) and were cleanly
+    // auto-closed are NOT crashed.
+    if (taskState === "approved" || taskState === "released") {
+      return "completed";
+    }
     // Has this slot EVER been connected?
     if (!slot.last_connected) {
       // Never connected — still starting up. Use a grace period.
@@ -179,14 +186,18 @@ export async function getTeamStatus(
   }
 
   // Determine overall status
-  const healthCounts = { healthy: 0, slow: 0, stuck: 0, crashed: 0, starting: 0 };
+  const healthCounts = { healthy: 0, slow: 0, stuck: 0, crashed: 0, starting: 0, completed: 0 };
   for (const a of agents) {
     healthCounts[a.health as keyof typeof healthCounts]++;
   }
 
   let overall: string;
-  if (session.status === "paused") {
+  if (session.status === "archived") {
+    overall = "archived";
+  } else if (session.status === "paused") {
     overall = "paused";
+  } else if (agents.length > 0 && healthCounts.completed === agents.length) {
+    overall = "completed";
   } else if (healthCounts.crashed > 0) {
     overall = "degraded";
   } else if (healthCounts.starting > 0 && healthCounts.starting === agents.length) {
@@ -231,13 +242,13 @@ export function formatTeamStatusForDisplay(status: TeamStatus): string {
 
   // Agent table with task_state
   lines.push("Agents:");
-  lines.push("  Name                 | Role              | Health  | Task State            | Status");
-  lines.push("  " + "-".repeat(90));
+  lines.push("  Name                 | Role              | Health    | Task State            | Status");
+  lines.push("  " + "-".repeat(92));
 
   for (const agent of status.agents) {
     const name = agent.name.padEnd(20).slice(0, 20);
     const role = agent.role.padEnd(17).slice(0, 17);
-    const health = agent.health.padEnd(7).slice(0, 7);
+    const health = agent.health.padEnd(9).slice(0, 9);
     const taskState = (agent.task_state || "idle").padEnd(21).slice(0, 21);
     const agentStatus = agent.paused ? "paused" : agent.status;
     lines.push(`  ${name} | ${role} | ${health} | ${taskState} | ${agentStatus}`);
