@@ -67,6 +67,11 @@ services:
       - MULTIAGENTS_HANG_TIMEOUT_MS=${MULTIAGENTS_HANG_TIMEOUT_MS:-900000}
       - MULTIAGENTS_HANG_ACTION=${MULTIAGENTS_HANG_ACTION:-kill}
       - MULTIAGENTS_NUDGE=${MULTIAGENTS_NUDGE:-0}
+      # Codex's own sandbox (bubblewrap) cannot create user namespaces under cap_drop ALL /
+      # no-new-privileges, so with `workspace-write` every shell command a Codex agent runs
+      # fails ("bwrap: ... unprivileged_userns_clone"). The container is the isolation boundary
+      # here, as it already is for Claude (--dangerously-skip-permissions).
+      - MULTIAGENTS_CODEX_SANDBOX=${MULTIAGENTS_CODEX_SANDBOX:-danger-full-access}
 
 volumes:
   multiagents_state:

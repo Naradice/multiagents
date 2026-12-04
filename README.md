@@ -443,6 +443,7 @@ Every pull request runs `.github/workflows/ci.yml` (`bun install --frozen-lockfi
 | `MULTIAGENTS_CLAUDE_COMMAND` / `MULTIAGENTS_CODEX_COMMAND` | `claude` / `codex app-server` | Override the CLI binaries the drivers run |
 | `MULTIAGENTS_ANTIGRAVITY_COMMAND` | `agy` | Override the Antigravity CLI binary; extra words are passed as leading arguments (e.g. `agy --sandbox`) |
 | `MULTIAGENTS_ANTIGRAVITY_MODEL` | - | Model slug for driver-launched Antigravity agents (see `agy models`) |
+| `MULTIAGENTS_CODEX_SANDBOX` | `workspace-write` | Sandbox mode for driver-launched Codex agents (`read-only` / `workspace-write` / `danger-full-access`). The Docker sandbox sets `danger-full-access`: Codex's bubblewrap sandbox cannot create user namespaces in the hardened container, so every command would fail |
 | `MULTIAGENTS_CLEANUP_INTERVAL_MS` | `30000` | Broker stale-peer sweep interval |
 | `MULTIAGENTS_LIVE_TESTS` | - | `1` runs the live tests against the real CLIs (costs API usage) |
 | `MULTIAGENTS_SESSION` / `MULTIAGENTS_SLOT` / `MULTIAGENTS_ROLE` / `MULTIAGENTS_NAME` | - | Agent identity, set by the orchestrator (also passed as `--session/--slot/--role/--name` args) |
