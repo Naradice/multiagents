@@ -69,8 +69,9 @@ beforeAll(async () => {
       ...process.env,
       MULTIAGENTS_PORT: String(BROKER_PORT),
       MULTIAGENTS_WEB_PORT: String(DASHBOARD_PORT),
-      // Prevent auto-open browser during tests
+      // Prevent auto-open browser and disable token auth for legacy dashboard integration tests
       MULTIAGENTS_NO_OPEN: "1",
+      MULTIAGENTS_DASHBOARD_NO_AUTH: "1",
     },
     stdout: "pipe",
     stderr: "pipe",

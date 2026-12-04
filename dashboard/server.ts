@@ -16,6 +16,7 @@ import { DASHBOARD_REFRESH } from "../shared/constants.ts";
 import { resolveBrokerPort, brokerUrl } from "../shared/broker-url.ts";
 import { deleteAgentTemplate, loadAgentTemplates, upsertAgentTemplate, type TemplateUpsertInput } from "../shared/templates.ts";
 import { TeamRunner, type LaunchSessionRequest } from "../orchestrator/team-runner.ts";
+import { generateDashboardToken, isAllowedLoopbackHost, verifyDashboardRequest } from "./security.ts";
 import type { Session, Slot, Peer, Message, GuardrailState, FileLock, FileOwnership } from "../shared/types.ts";
 import type { PlanState } from "../shared/broker-client.ts";
 
@@ -28,6 +29,13 @@ const BROKER_URL = brokerUrl();
 const broker = new BrokerClient(BROKER_URL);
 const teamRunner = new TeamRunner(broker);
 const DEFAULT_PROJECT_DIR = process.env.MULTIAGENTS_DEFAULT_PROJECT_DIR?.trim() || process.cwd();
+
+// Per-launch dashboard auth token. Immediately stripped from process.env so
+// sub-agents spawned by TeamRunner never inherit it and cannot call /api/*.
+const DASHBOARD_TOKEN: string | null = process.env.MULTIAGENTS_DASHBOARD_NO_AUTH === "1"
+  ? null
+  : (process.env.MULTIAGENTS_DASHBOARD_TOKEN?.trim() || generateDashboardToken());
+delete process.env.MULTIAGENTS_DASHBOARD_TOKEN;
 
 // --- Session resolution (same logic as TUI) ---
 
@@ -227,13 +235,26 @@ const server = Bun.serve({
   async fetch(req, server) {
     const url = new URL(req.url);
 
-    // WebSocket upgrade
+    // WebSocket upgrade (verify Host, Origin, and token)
     if (url.pathname === "/ws") {
+      const guard = verifyDashboardRequest(req, url, DASHBOARD_TOKEN, { isWebSocket: true });
+      if (!guard.ok) {
+        return Response.json({ error: guard.error }, { status: guard.status });
+      }
       const upgraded = server.upgrade(req);
       if (!upgraded) {
         return new Response("WebSocket upgrade failed", { status: 400 });
       }
       return undefined as any;
+    }
+
+    // All /api/* endpoints require loopback Host, same-origin/loopback Origin,
+    // strict application/json Content-Type on POST/PUT, and valid dashboard token.
+    if (url.pathname.startsWith("/api/")) {
+      const guard = verifyDashboardRequest(req, url, DASHBOARD_TOKEN);
+      if (!guard.ok) {
+        return Response.json({ error: guard.error }, { status: guard.status });
+      }
     }
 
     // API: switch session
@@ -384,8 +405,11 @@ const server = Bun.serve({
       }
     }
 
-    // Serve index.html for root
+    // Serve index.html for root (still enforce loopback Host to block DNS rebinding)
     if (url.pathname === "/" || url.pathname === "/index.html") {
+      if (!isAllowedLoopbackHost(req.headers.get("host"))) {
+        return new Response("Forbidden host header", { status: 403 });
+      }
       return new Response(indexHtml, {
         headers: { "Content-Type": "text/html; charset=utf-8" },
       });
@@ -417,14 +441,22 @@ const server = Bun.serve({
 // Start polling
 await startPolling();
 
-console.error(`[web-dashboard] Listening on http://127.0.0.1:${WEB_DASHBOARD_PORT}`);
+const dashboardUrl = DASHBOARD_TOKEN
+  ? `http://127.0.0.1:${WEB_DASHBOARD_PORT}/?token=${DASHBOARD_TOKEN}`
+  : `http://127.0.0.1:${WEB_DASHBOARD_PORT}`;
+
+const logUrl = (DASHBOARD_TOKEN && process.env.MULTIAGENTS_DASHBOARD_QUIET_TOKEN === "1")
+  ? `http://127.0.0.1:${WEB_DASHBOARD_PORT}/ (token-protected)`
+  : dashboardUrl;
+
+console.error(`[web-dashboard] Listening on ${logUrl}`);
 console.error(`[web-dashboard] Session: ${sessionId ?? "(none — waiting for session)"}`);
 
 // Auto-open in browser (skip in test mode)
 if (!process.env.MULTIAGENTS_NO_OPEN) {
   try {
     const platform = process.platform;
-    const url = `http://127.0.0.1:${WEB_DASHBOARD_PORT}`;
+    const url = dashboardUrl;
     if (platform === "darwin") {
       Bun.spawn(["open", url], { stdio: ["ignore", "ignore", "ignore"] }).unref();
     } else if (platform === "linux") {

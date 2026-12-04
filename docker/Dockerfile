@@ -48,9 +48,9 @@ ENV CLAUDE_CONFIG_DIR=/home/agent/.claude
 ENV NO_BROWSER=true
 ENV PATH="/home/agent/.bun/bin:/home/agent/.local/bin:/home/agent/.antigravity/bin:${PATH}"
 
-# Install Antigravity CLI (agy) when enabled, and guard interactive bash against empty API keys
+# Install Antigravity CLI (agy) when enabled, and guard interactive bash against empty API keys & dashboard token leakage
 RUN mkdir -p /home/agent/.claude /home/agent/.codex /home/agent/.gemini /home/agent/.multiagents /home/agent/.local/bin \
- && printf '\n# Unset empty API key / GCP project env vars so CLIs fall back to subscription OAuth login\nfor _k in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION; do [ -z "${!_k:-}" ] && unset "$_k"; done; unset _k\n' >> /home/agent/.bashrc \
+ && printf '\n# Unset empty API key / GCP project env vars so CLIs fall back to subscription OAuth login\nfor _k in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION; do [ -z "${!_k:-}" ] && unset "$_k"; done; unset _k\nunset MULTIAGENTS_DASHBOARD_TOKEN\n' >> /home/agent/.bashrc \
  && if [ "$INSTALL_AGY" = "1" ]; then curl -fsSL https://antigravity.google/cli/install.sh | bash; fi
 
 WORKDIR /opt/multiagents

@@ -85,6 +85,14 @@ if ($MemLimit) {
   $env:SANDBOX_MEM_LIMIT = $MemLimit
 }
 
+# Generate a per-launch random token for the Web Dashboard API/WebSocket unless already provided.
+if (-not $env:MULTIAGENTS_DASHBOARD_TOKEN) {
+  $bytes = New-Object byte[] 24
+  [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+  $env:MULTIAGENTS_DASHBOARD_TOKEN = ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
+$dashToken = $env:MULTIAGENTS_DASHBOARD_TOKEN
+
 $composeArgs = @("compose", "-f", $composeFile)
 $gpuSpec = $Gpu.Trim()
 if ($gpuSpec -and $gpuSpec.ToLower() -ne "none") {
@@ -133,6 +141,6 @@ Write-Host "Starting multiagents sandbox for $resolved ..." -ForegroundColor Cya
 & docker @upArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "Dashboard: http://127.0.0.1:$WebPort" -ForegroundColor Green
+Write-Host "Dashboard: http://127.0.0.1:$WebPort/?token=$dashToken" -ForegroundColor Green
 Write-Host "Opening shell inside /workspace (type 'exit' to leave; sandbox keeps running until -Down)..." -ForegroundColor Gray
-& docker @($composeArgs + @("exec", "sandbox", "bash"))
+& docker @($composeArgs + @("exec", "-e", "MULTIAGENTS_DASHBOARD_TOKEN=", "sandbox", "bash"))

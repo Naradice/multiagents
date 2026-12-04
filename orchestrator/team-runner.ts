@@ -12,6 +12,7 @@ import type { BrokerClient } from "../shared/broker-client.ts";
 import { spawnBrokerDaemon } from "../shared/broker-daemon.ts";
 import { findExecutable } from "../shared/executable.ts";
 import { resolveAgentConfigFromTemplate, VALID_TEMPLATE_AGENT_TYPES, type AgentConfigInput } from "../shared/templates.ts";
+import { isPathWithinRoot } from "../dashboard/security.ts";
 import type { AgentLaunchConfig, LaunchableAgentType } from "../shared/types.ts";
 import { getGitRoot, log, slugify } from "../shared/utils.ts";
 import { deliverPendingMessages, type DriverSlot } from "./delivery.ts";
@@ -33,6 +34,14 @@ import {
 } from "./supervision.ts";
 
 const LOG_PREFIX = "team-runner";
+const DEFAULT_MAX_AGENTS_PER_SESSION = 6;
+const DEFAULT_MAX_ACTIVE_SESSIONS = 4;
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw?.trim()) return fallback;
+  const n = Number(raw.trim());
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
 
 export interface LaunchSessionRequest {
   project_dir: string;
@@ -251,6 +260,25 @@ export class TeamRunner {
     if (!sessionName) throw new Error("session_name is required.");
     if (!Array.isArray(req.agents) || req.agents.length === 0) {
       throw new Error("At least one agent is required.");
+    }
+
+    const maxAgents = parsePositiveInt(process.env.MULTIAGENTS_MAX_AGENTS_PER_SESSION, DEFAULT_MAX_AGENTS_PER_SESSION);
+    if (req.agents.length > maxAgents) {
+      throw new Error(`Too many agents requested (${req.agents.length}); maximum per session is ${maxAgents}.`);
+    }
+
+    const maxSessions = parsePositiveInt(process.env.MULTIAGENTS_MAX_ACTIVE_SESSIONS, DEFAULT_MAX_ACTIVE_SESSIONS);
+    let activeCount = 0;
+    for (const [, procs] of this.activeProcesses) {
+      if (procs.size > 0) activeCount++;
+    }
+    if (activeCount >= maxSessions) {
+      throw new Error(`Maximum concurrent dashboard sessions reached (${maxSessions}). Stop an existing session first.`);
+    }
+
+    const allowedRoot = process.env.MULTIAGENTS_ALLOWED_WORKSPACE_ROOT?.trim();
+    if (allowedRoot && !isPathWithinRoot(projectDir, allowedRoot)) {
+      throw new Error(`project_dir "${projectDir}" is outside the allowed workspace root "${allowedRoot}".`);
     }
 
     const agents: AgentLaunchConfig[] = req.agents.map((entry) =>

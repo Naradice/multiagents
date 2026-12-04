@@ -5,7 +5,7 @@ Windows ホストの他フォルダを隔離した状態で `multiagents`（Brok
 ## 隔離される内容
 - コンテナから見えるホストファイルは **`-ProjectDir` で指定した 1 プロジェクトのみ**（`/workspace`）。`C:\Users` や他の `C:\AIWS` フォルダは物理的に不可視。
 - 非 root ユーザー（`agent`）・`cap_drop: [ALL]`・`no-new-privileges: true`・メモリ/CPU/PID 上限付きで起動。
-- Web ダッシュボードはホストの **`127.0.0.1:7990`** のみに公開（ホスト側の `:7900` と衝突せず、LAN にも露出しない）。
+- Web ダッシュボードはホストの **`127.0.0.1:7990`** のみに公開（ホスト側の `:7900` と衝突せず、LAN にも露出しない）。起動ごとに自動生成されるトークン付き URL（`?token=...`）で認証され、`Host` / `Origin` / `Content-Type` 検証と `/workspace` 配下への `project_dir` 制限も有効。
 - コンテナ内からホストの `review_pipelines` 等へ繋ぐ場合は `http://host.docker.internal:8765` を利用可能。
 
 ## クイックスタート（サブスク定額ログイン推奨・PowerShell）

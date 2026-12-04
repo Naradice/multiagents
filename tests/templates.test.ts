@@ -188,6 +188,8 @@ describe("dashboard /api/templates HTTP CRUD", () => {
     const templatesPath = path.join(dir, "agent-templates.json");
     const dashPort = 17991;
     const brokerPort = 17992; // unused port — templates API works even when broker is offline
+    const dashToken = "test-dashboard-token-templates";
+    const authHeaders = { "X-Multiagents-Token": dashToken };
 
     const proc = Bun.spawn([process.execPath, "dashboard/server.ts"], {
       cwd: process.cwd(),
@@ -197,6 +199,7 @@ describe("dashboard /api/templates HTTP CRUD", () => {
         MULTIAGENTS_PORT: String(brokerPort),
         MULTIAGENTS_WEB_PORT: String(dashPort),
         MULTIAGENTS_TEMPLATES_PATH: templatesPath,
+        MULTIAGENTS_DASHBOARD_TOKEN: dashToken,
       },
       stdout: "ignore",
       stderr: "ignore",
@@ -207,23 +210,24 @@ describe("dashboard /api/templates HTTP CRUD", () => {
       let ready = false;
       for (let i = 0; i < 40; i++) {
         try {
-          const r = await fetch(`${baseUrl}/api/templates`);
+          const r = await fetch(`${baseUrl}/api/templates`, { headers: authHeaders });
           if (r.ok) { ready = true; break; }
         } catch { /* starting */ }
         await Bun.sleep(100);
       }
       expect(ready).toBe(true);
 
-      // HTML includes Templates tab, New Session modal, and message send bar
+      // HTML includes Templates tab, New Session modal, auth banner, and message send bar
       const html = await (await fetch(`${baseUrl}/`)).text();
       expect(html).toContain('data-tab="templates"');
       expect(html).toContain('id="panel-templates"');
       expect(html).toContain('id="btn-new-session"');
       expect(html).toContain('id="launch-modal"');
       expect(html).toContain('id="msg-send-bar"');
+      expect(html).toContain('id="auth-banner"');
 
       // GET /api/agents/available returns default_project_dir and 4 CLI entries
-      const availRes = await fetch(`${baseUrl}/api/agents/available`);
+      const availRes = await fetch(`${baseUrl}/api/agents/available`, { headers: authHeaders });
       expect(availRes.status).toBe(200);
       const availBody = await availRes.json() as any;
       expect(typeof availBody.default_project_dir).toBe("string");
@@ -232,7 +236,7 @@ describe("dashboard /api/templates HTTP CRUD", () => {
       // POST /api/sessions/create validates empty agents cleanly (400)
       const badCreate = await fetch(`${baseUrl}/api/sessions/create`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { ...authHeaders, "Content-Type": "application/json" },
         body: JSON.stringify({ session_name: "demo", project_dir: dir, agents: [] }),
       });
       expect(badCreate.status).toBe(400);
@@ -240,7 +244,7 @@ describe("dashboard /api/templates HTTP CRUD", () => {
       // POST create
       const postRes = await fetch(`${baseUrl}/api/templates`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { ...authHeaders, "Content-Type": "application/json" },
         body: JSON.stringify({
           name: "Python Perf",
           agent_type: "claude",
@@ -256,13 +260,13 @@ describe("dashboard /api/templates HTTP CRUD", () => {
       expect(postBody.templates.length).toBe(1);
 
       // GET list
-      const listBody = await (await fetch(`${baseUrl}/api/templates`)).json() as any;
+      const listBody = await (await fetch(`${baseUrl}/api/templates`, { headers: authHeaders })).json() as any;
       expect(listBody.templates.map((t: any) => t.id)).toEqual(["python-perf"]);
 
       // PUT update
       const putRes = await fetch(`${baseUrl}/api/templates/python-perf`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { ...authHeaders, "Content-Type": "application/json" },
         body: JSON.stringify({
           name: "Python Perf Pro",
           agent_type: "codex",
@@ -276,13 +280,13 @@ describe("dashboard /api/templates HTTP CRUD", () => {
       expect(putBody.template.name).toBe("Python Perf Pro");
 
       // DELETE
-      const delRes = await fetch(`${baseUrl}/api/templates/python-perf`, { method: "DELETE" });
+      const delRes = await fetch(`${baseUrl}/api/templates/python-perf`, { method: "DELETE", headers: authHeaders });
       expect(delRes.status).toBe(200);
       const delBody = await delRes.json() as any;
       expect(delBody.templates).toEqual([]);
 
       // DELETE missing -> 404
-      const missingRes = await fetch(`${baseUrl}/api/templates/python-perf`, { method: "DELETE" });
+      const missingRes = await fetch(`${baseUrl}/api/templates/python-perf`, { method: "DELETE", headers: authHeaders });
       expect(missingRes.status).toBe(404);
     } finally {
       proc.kill();

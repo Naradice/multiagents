@@ -456,6 +456,18 @@
     }
     .msg-send-bar select { width: auto; min-width: 150px; max-width: 220px; }
     .msg-send-bar input { flex: 1; }
+    .auth-banner {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 20px;
+      background: rgba(210, 153, 34, 0.12);
+      border-bottom: 1px solid rgba(210, 153, 34, 0.45);
+      font-size: 12px;
+      color: var(--text);
+    }
+    .auth-banner.visible { display: flex; flex-wrap: wrap; }
+    .auth-banner input { max-width: 340px; }
 
     /* --- Mobile --- */
     @media (max-width: 768px) {
@@ -486,6 +498,13 @@
         <span id="ws-status" style="font-size:11px"></span>
       </div>
     </div>
+
+    <!-- Auth banner (shown if server requires a token and none/invalid was supplied) -->
+    <form id="auth-banner" class="auth-banner">
+      <span><strong>Dashboard locked:</strong> open the tokenized URL printed at startup or paste the dashboard token:</span>
+      <input id="auth-token-input" class="tpl-input" type="password" placeholder="MULTIAGENTS_DASHBOARD_TOKEN" autocomplete="off" />
+      <button type="submit" class="tpl-btn primary">Unlock</button>
+    </form>
 
     <!-- Tabs -->
     <div class="tabs" id="tab-bar">
@@ -575,16 +594,74 @@
     let activeTab = "agents";
     let ws = null;
     let wsAttempt = 0;
+    let wsPingTimer = null;
     let autoScroll = true;
+
+    // --- Dashboard Auth Token ---
+    const TOKEN_STORAGE_KEY = "multiagents_dashboard_token";
+    let dashToken = (() => {
+      try {
+        const params = new URLSearchParams(location.search);
+        const fromUrl = params.get("token");
+        if (fromUrl) {
+          sessionStorage.setItem(TOKEN_STORAGE_KEY, fromUrl);
+          params.delete("token");
+          const cleanSearch = params.toString();
+          const cleanUrl = location.pathname + (cleanSearch ? `?${cleanSearch}` : "") + location.hash;
+          history.replaceState(null, "", cleanUrl);
+          return fromUrl;
+        }
+        return sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+      } catch {
+        return "";
+      }
+    })();
+
+    function showAuthBanner(show) {
+      const banner = document.getElementById("auth-banner");
+      if (banner) banner.classList.toggle("visible", !!show);
+    }
+
+    async function apiFetch(url, opts = {}) {
+      const headers = new Headers(opts.headers || {});
+      if (dashToken) headers.set("X-Multiagents-Token", dashToken);
+      if (opts.body && !headers.has("Content-Type")) {
+        headers.set("Content-Type", "application/json");
+      }
+      const res = await fetch(url, { ...opts, headers });
+      if (res.status === 401) {
+        showAuthBanner(true);
+      } else if (res.ok) {
+        showAuthBanner(false);
+      }
+      return res;
+    }
+
+    document.getElementById("auth-banner")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const inp = document.getElementById("auth-token-input");
+      const val = inp.value.trim();
+      if (!val) return;
+      dashToken = val;
+      try { sessionStorage.setItem(TOKEN_STORAGE_KEY, val); } catch {}
+      inp.value = "";
+      showAuthBanner(false);
+      wsAttempt = 0;
+      if (ws) { try { ws.close(); } catch {} } else { connectWs(); }
+      loadTemplates();
+    });
 
     // --- WebSocket ---
 
     function connectWs() {
-      const url = `ws://${location.host}/ws`;
+      const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
+      const qs = dashToken ? `?token=${encodeURIComponent(dashToken)}` : "";
+      const url = `${wsProto}//${location.host}/ws${qs}`;
       ws = new WebSocket(url);
 
       ws.onopen = () => {
         wsAttempt = 0;
+        showAuthBanner(false);
         document.getElementById("ws-status").textContent = "live";
         document.getElementById("ws-status").style.color = "#3fb950";
       };
@@ -610,7 +687,9 @@
       ws.onerror = () => ws.close();
 
       // Keepalive ping
-      setInterval(() => { if (ws?.readyState === 1) ws.send("ping"); }, 30000);
+      if (!wsPingTimer) {
+        wsPingTimer = setInterval(() => { if (ws?.readyState === 1) ws.send("ping"); }, 30000);
+      }
     }
 
     // --- Tab switching ---
@@ -1057,7 +1136,8 @@
 
     async function fetchSessions() {
       try {
-        const res = await fetch("/api/sessions");
+        const res = await apiFetch("/api/sessions");
+        if (!res.ok) { allSessions = []; renderPicker(); return; }
         allSessions = await res.json();
         // Sort: active first, then paused, then archived; within each group by most recent
         allSessions.sort((a, b) => {
@@ -1117,7 +1197,7 @@
     async function selectSession(id) {
       closePicker();
       try {
-        await fetch("/api/session", {
+        await apiFetch("/api/session", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ session_id: id }),
@@ -1167,7 +1247,7 @@
 
     async function loadTemplates() {
       try {
-        const res = await fetch("/api/templates");
+        const res = await apiFetch("/api/templates");
         if (res.ok) {
           const data = await res.json();
           templates = Array.isArray(data.templates) ? data.templates : [];
@@ -1406,7 +1486,7 @@
         el.addEventListener("click", async () => {
           const id = el.dataset.tplDel;
           try {
-            const res = await fetch(`/api/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
+            const res = await apiFetch(`/api/templates/${encodeURIComponent(id)}`, { method: "DELETE" });
             const data = await res.json();
             if (!res.ok) throw new Error(data.error || "Delete failed");
             templates = data.templates || [];
@@ -1438,7 +1518,7 @@
         try {
           const url = editingTemplateId ? `/api/templates/${encodeURIComponent(editingTemplateId)}` : "/api/templates";
           const method = editingTemplateId ? "PUT" : "POST";
-          const res = await fetch(url, {
+          const res = await apiFetch(url, {
             method,
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
@@ -1487,7 +1567,7 @@
 
       await loadTemplates();
       try {
-        const res = await fetch("/api/agents/available");
+        const res = await apiFetch("/api/agents/available");
         if (res.ok) {
           const data = await res.json();
           availableClis = data.agents || [];
@@ -1618,7 +1698,7 @@
       statusEl.className = "tpl-status";
       statusEl.textContent = "Launching agents (this may take a few seconds)...";
       try {
-        const res = await fetch("/api/sessions/create", {
+        const res = await apiFetch("/api/sessions/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -1650,7 +1730,7 @@
       if (!state?.sessionId) return;
       if (!confirm(`Stop all agents and archive session "${state.session?.name || state.sessionId}"?`)) return;
       try {
-        await fetch("/api/sessions/stop", {
+        await apiFetch("/api/sessions/stop", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ session_id: state.sessionId }),
@@ -1667,7 +1747,7 @@
       if (!text) return;
       input.disabled = true;
       try {
-        const res = await fetch("/api/messages/send", {
+        const res = await apiFetch("/api/messages/send", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
