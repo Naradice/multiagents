@@ -43,6 +43,25 @@ Windows ホストの他フォルダを隔離した状態で `multiagents`（Brok
 
 > **従量 API キーで使う場合**：`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` を環境変数または `docker/.env` に設定すると、そちらが優先されます。
 
+## GPU 選択・メモリ指定（オプション）
+
+デフォルトでは GPU はマウントされません（GPU なしの会社 PC 等でもそのまま動作します）。
+NVIDIA GPU を使う場合は `-Gpu` で割り当てる GPU を指定できます：
+
+```powershell
+# 利用可能な GPU 一覧を確認（GPU 0 / GPU 1 の番号確認）
+.\docker\sandbox.ps1 -ListGpus
+
+# GPU 1（例: RTX 3060 Ti）だけ割り当て、メモリ上限を 8GB にして起動
+.\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project -Gpu 1 -MemLimit 8g
+
+# 複数指定や全 GPU 指定
+.\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project -Gpu 0,1
+.\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project -Gpu all
+```
+
+> **Windows Docker Desktop（WSL2）での補足**：WSL2 は `/dev/dxg` 経由で GPU を共有するため、コンテナ内の `nvidia-smi -L` 自体は全 GPU を表示しますが、`-Gpu 1` 指定時は `CUDA_DEVICE_ORDER=PCI_BUS_ID` と `CUDA_VISIBLE_DEVICES=1` が自動設定されるため、PyTorch / CUDA / Ollama 等の実処理は指定した GPU のみを使用します。
+
 ## 停止・完全初期化
 
 ```powershell

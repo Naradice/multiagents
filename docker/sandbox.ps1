@@ -4,13 +4,18 @@
 
 .EXAMPLE
   .\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project
-  .\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project -Rebuild
+  .\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project -Gpu 1 -MemLimit 8g
+  .\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project -Gpu all -Rebuild
+  .\docker\sandbox.ps1 -ListGpus
   .\docker\sandbox.ps1 -Down
   .\docker\sandbox.ps1 -Reset
 #>
 param(
   [string]$ProjectDir,
   [int]$WebPort = 7990,
+  [string]$Gpu = "none",
+  [string]$MemLimit = "",
+  [switch]$ListGpus,
   [switch]$Rebuild,
   [switch]$Down,
   [switch]$Reset,
@@ -19,6 +24,16 @@ param(
 
 $ErrorActionPreference = "Stop"
 $composeFile = Join-Path $PSScriptRoot "docker-compose.yml"
+$gpuOverrideFile = Join-Path $PSScriptRoot ".gpu-override.yml"
+
+if ($ListGpus) {
+  if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+    nvidia-smi -L
+  } else {
+    Write-Warning "nvidia-smi not found on PATH."
+  }
+  exit 0
+}
 
 function Assert-DockerRunning {
   $null = docker info --format '{{.ServerVersion}}' 2>$null
@@ -33,14 +48,16 @@ Assert-DockerRunning
 if ($Reset) {
   $env:SANDBOX_PROJECT_DIR = if ($ProjectDir) { $ProjectDir } else { $PSScriptRoot }
   docker compose -f $composeFile down -v --remove-orphans
-  Write-Host "Sandbox container and state volume wiped." -ForegroundColor Green
+  Remove-Item -LiteralPath $gpuOverrideFile -Force -ErrorAction SilentlyContinue
+  Write-Host "Sandbox container and all volumes (including auth & state) wiped." -ForegroundColor Green
   exit 0
 }
 
 if ($Down) {
   $env:SANDBOX_PROJECT_DIR = if ($ProjectDir) { $ProjectDir } else { $PSScriptRoot }
   docker compose -f $composeFile down
-  Write-Host "Sandbox stopped." -ForegroundColor Green
+  Remove-Item -LiteralPath $gpuOverrideFile -Force -ErrorAction SilentlyContinue
+  Write-Host "Sandbox stopped (auth & state volumes preserved)." -ForegroundColor Green
   exit 0
 }
 
@@ -64,8 +81,52 @@ if (-not $AllowBroadMount -and ($blockedRoots -contains $resolved)) {
 
 $env:SANDBOX_PROJECT_DIR = $resolved
 $env:SANDBOX_WEB_PORT = [string]$WebPort
+if ($MemLimit) {
+  $env:SANDBOX_MEM_LIMIT = $MemLimit
+}
 
-$upArgs = @("compose", "-f", $composeFile, "up", "-d")
+$composeArgs = @("compose", "-f", $composeFile)
+$gpuSpec = $Gpu.Trim()
+if ($gpuSpec -and $gpuSpec.ToLower() -ne "none") {
+  $envLines = @(
+    '      CUDA_DEVICE_ORDER: "PCI_BUS_ID"'
+  )
+  if ($gpuSpec.ToLower() -eq "all") {
+    $deviceBlock = "            count: all"
+  } else {
+    $ids = $gpuSpec.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+    if ($ids.Count -eq 0) {
+      Write-Error "Invalid -Gpu value '$Gpu'. Use 'none', 'all', or GPU index/UUID list such as '0', '1', or '0,1'."
+      exit 1
+    }
+    $idYaml = ($ids | ForEach-Object { "'$_'" }) -join ", "
+    $deviceBlock = "            device_ids: [$idYaml]"
+    # On Windows Docker Desktop (WSL2 /dev/dxg), nvidia-smi lists all host GPUs;
+    # CUDA_VISIBLE_DEVICES ensures CUDA/PyTorch/Ollama workloads only see the chosen GPU(s).
+    $envLines += "      CUDA_VISIBLE_DEVICES: `"$($ids -join ',')`""
+  }
+
+  $overrideContent = @(
+    "services:",
+    "  sandbox:",
+    "    environment:",
+    ($envLines -join "`n"),
+    "    deploy:",
+    "      resources:",
+    "        reservations:",
+    "          devices:",
+    "            - driver: nvidia",
+    $deviceBlock,
+    "              capabilities: [gpu]"
+  ) -join "`n"
+  Set-Content -LiteralPath $gpuOverrideFile -Value ($overrideContent + "`n") -Encoding UTF8
+  $composeArgs += @("-f", $gpuOverrideFile)
+  Write-Host "GPU passthrough enabled: $gpuSpec" -ForegroundColor Yellow
+} else {
+  Remove-Item -LiteralPath $gpuOverrideFile -Force -ErrorAction SilentlyContinue
+}
+
+$upArgs = $composeArgs + @("up", "-d")
 if ($Rebuild) { $upArgs += "--build" }
 
 Write-Host "Starting multiagents sandbox for $resolved ..." -ForegroundColor Cyan
@@ -74,4 +135,4 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "Dashboard: http://127.0.0.1:$WebPort" -ForegroundColor Green
 Write-Host "Opening shell inside /workspace (type 'exit' to leave; sandbox keeps running until -Down)..." -ForegroundColor Gray
-docker compose -f $composeFile exec sandbox bash
+& docker @($composeArgs + @("exec", "sandbox", "bash"))
