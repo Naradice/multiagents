@@ -40,6 +40,8 @@ claude --dangerously-load-development-channels server:multiagents
 # MULTIAGENTS_CLAUDE_MODEL (model for driver-launched Claude agents),
 # MULTIAGENTS_CLAUDE_COMMAND / MULTIAGENTS_CODEX_COMMAND / MULTIAGENTS_ANTIGRAVITY_COMMAND
 # (override the CLI binaries), MULTIAGENTS_ANTIGRAVITY_MODEL (model slug for Antigravity agents),
+# MULTIAGENTS_CODEX_SANDBOX (sandbox of driver-launched Codex threads; default workspace-write,
+# the Docker sandbox sets danger-full-access because bwrap cannot run there),
 # MULTIAGENTS_CLEANUP_INTERVAL_MS (broker stale-peer sweep), MULTIAGENTS_NO_DASHBOARD=1
 # (orchestrator opens no terminal/web dashboards — tests, headless hosts),
 # MULTIAGENTS_LIVE_TESTS=1 (run the live tests against the real CLIs, costs API usage).

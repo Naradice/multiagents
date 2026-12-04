@@ -12,7 +12,7 @@ import type { ClaudeDriver } from "./claude-driver.ts";
 import type { AntigravityDriver } from "./antigravity-driver.ts";
 import { FLAP_THRESHOLD, FLAP_WINDOW_MS } from "../shared/constants.ts";
 import { log, safeJsonParse, formatDuration } from "../shared/utils.ts";
-import { relaunchIntoSlot, buildTeamContext, ENRICHED_PATH, codexDeveloperInstructions, codexThreadConfig } from "./launcher.ts";
+import { relaunchIntoSlot, buildTeamContext, ENRICHED_PATH, codexDeveloperInstructions, codexThreadConfig, codexSandboxMode } from "./launcher.ts";
 
 const LOG_PREFIX = "recovery";
 
@@ -224,7 +224,7 @@ export async function respawnAgent(
 
     if (previousThreadId) {
       try {
-        await driver.resumeSession({ threadId: previousThreadId, cwd: projectDir, sandbox: "workspace-write", developerInstructions, config });
+        await driver.resumeSession({ threadId: previousThreadId, cwd: projectDir, sandbox: codexSandboxMode(), developerInstructions, config });
         threadId = previousThreadId;
         log(LOG_PREFIX, `Resumed Codex thread ${previousThreadId} for slot ${slotId} (PID ${driver.pid})`);
       } catch (err) {
@@ -236,7 +236,7 @@ export async function respawnAgent(
       const bootstrap = await driver.startSession({
         prompt: `You are "${identity.name}" (${identity.role}). You are being restarted. Reply: "Ready."`,
         cwd: projectDir,
-        sandbox: "workspace-write",
+        sandbox: codexSandboxMode(),
         developerInstructions,
         config,
       });

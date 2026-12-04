@@ -11,7 +11,7 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { rewriteCodexMcpConfig, codexThreadConfigFor, launchAgent } from "../orchestrator/launcher.ts";
+import { rewriteCodexMcpConfig, codexThreadConfigFor, codexSandboxMode, launchAgent } from "../orchestrator/launcher.ts";
 import { respawnAgent } from "../orchestrator/recovery.ts";
 
 const FAKE_CODEX = new URL("./fakes/fake-codex-app-server.ts", import.meta.url).pathname;
@@ -105,6 +105,22 @@ describe("codexThreadConfigFor", () => {
   });
 });
 
+describe("codexSandboxMode", () => {
+  test("defaults to workspace-write", () => {
+    expect(codexSandboxMode({})).toBe("workspace-write");
+    expect(codexSandboxMode({ MULTIAGENTS_CODEX_SANDBOX: "  " })).toBe("workspace-write");
+  });
+
+  test("takes a valid mode from MULTIAGENTS_CODEX_SANDBOX", () => {
+    expect(codexSandboxMode({ MULTIAGENTS_CODEX_SANDBOX: "danger-full-access" })).toBe("danger-full-access");
+    expect(codexSandboxMode({ MULTIAGENTS_CODEX_SANDBOX: " read-only " })).toBe("read-only");
+  });
+
+  test("falls back to workspace-write on an unknown mode", () => {
+    expect(codexSandboxMode({ MULTIAGENTS_CODEX_SANDBOX: "full" })).toBe("workspace-write");
+  });
+});
+
 describe("Codex threads started by the orchestrator", () => {
   const configPath = path.join(process.env.HOME ?? "", ".codex", "config.toml");
   const saved = { config: null as string | null, command: process.env.MULTIAGENTS_CODEX_COMMAND, log: process.env.FAKE_CODEX_LOG };
@@ -165,6 +181,20 @@ describe("Codex threads started by the orchestrator", () => {
     expect(config).toContain(STANDALONE);
     expect(config).toContain("[features]\nmemories = true");
     expect(peerSections(config)).toHaveLength(1);
+  });
+
+  test("a launch uses the sandbox mode from MULTIAGENTS_CODEX_SANDBOX", async () => {
+    writeConfig(`[features]
+memories = true
+`);
+    const savedMode = process.env.MULTIAGENTS_CODEX_SANDBOX;
+    process.env.MULTIAGENTS_CODEX_SANDBOX = "danger-full-access";
+    try {
+      await launch();
+      expect((await request("thread/start")).params.sandbox).toBe("danger-full-access");
+    } finally {
+      if (savedMode === undefined) delete process.env.MULTIAGENTS_CODEX_SANDBOX; else process.env.MULTIAGENTS_CODEX_SANDBOX = savedMode;
+    }
   });
 
   test("a launch without a standalone server sends no override", async () => {

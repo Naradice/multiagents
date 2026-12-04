@@ -268,6 +268,24 @@ export function codexThreadConfigFor(toml: string): Record<string, unknown> | un
   return tomlTables(toml).some((t) => isMcpServerTable(t.head, "multiagents")) ? { "mcp_servers.multiagents.enabled": false } : undefined;
 }
 
+export type CodexSandboxMode = "read-only" | "workspace-write" | "danger-full-access";
+const CODEX_SANDBOX_MODES: readonly CodexSandboxMode[] = ["read-only", "workspace-write", "danger-full-access"];
+
+/**
+ * Sandbox mode for driver-launched Codex threads: `MULTIAGENTS_CODEX_SANDBOX`, else
+ * `workspace-write`. Codex's own sandbox (bubblewrap on Linux) needs unprivileged user
+ * namespaces, which a hardened container (cap_drop ALL, no-new-privileges) refuses, so
+ * every shell command fails there; the Docker sandbox sets `danger-full-access` and
+ * relies on the container as the boundary, as it already does for Claude.
+ */
+export function codexSandboxMode(env: Record<string, string | undefined> = process.env): CodexSandboxMode {
+  const raw = env.MULTIAGENTS_CODEX_SANDBOX?.trim();
+  if (!raw) return "workspace-write";
+  if ((CODEX_SANDBOX_MODES as readonly string[]).includes(raw)) return raw as CodexSandboxMode;
+  log(LOG_PREFIX, `Ignoring invalid MULTIAGENTS_CODEX_SANDBOX="${raw}" (expected ${CODEX_SANDBOX_MODES.join(" | ")}); using workspace-write`);
+  return "workspace-write";
+}
+
 /** Config overrides for a Codex thread the orchestrator drives. */
 export function codexThreadConfig(): Record<string, unknown> | undefined {
   try {
@@ -676,7 +694,7 @@ async function spawnCodexAgent(
       const bootstrap = await driver.startSession({
         prompt: bootstrapPrompt,
         cwd: identity.projectDir,
-        sandbox: "workspace-write",
+        sandbox: codexSandboxMode(),
         developerInstructions: codexDeveloperInstructions(identity),
         config: codexThreadConfig(),
       });
