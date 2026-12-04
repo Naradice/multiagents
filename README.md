@@ -41,22 +41,79 @@ Built on [MCP (Model Context Protocol)](https://modelcontextprotocol.io/).
 - **Graceful shutdown**: released agents are closed once idle; broker and orchestrator kill all managed processes on exit
 - **Self-update**: `multiagents update` upgrades the installation with whichever package manager installed it
 
-## Quick Start
+## Quick Start (Docker Sandbox — Recommended)
+
+Run `multiagents` and its agent CLIs (`claude`, `codex`, `agy`, and optionally `gemini`) inside an isolated Linux container that mounts **only** the single target project folder as `/workspace`. Subscription logins are persisted across restarts in Docker named volumes (`claude_auth`, `codex_auth`, `gemini_auth`), and the web dashboard is published only to `http://127.0.0.1:7990`.
+
+```powershell
+git clone https://github.com/Naradice/multiagents.git
+cd multiagents
+```
+
+> Make sure **Docker Desktop** is running before launching. See [docker/README.md](docker/README.md) for full details.
+
+### CPU Mode (Default — No GPU Required)
+
+Works on any machine (including laptops and corporate PCs without NVIDIA GPUs):
+
+```powershell
+# First launch (builds image and starts isolated sandbox)
+.\docker\sandbox.ps1 -ProjectDir C:\path\to\your-project -Rebuild
+
+# Subsequent launches (reuses built image and saved logins)
+.\docker\sandbox.ps1 -ProjectDir C:\path\to\your-project
+
+# Optional: include legacy Gemini CLI (e.g., for corporate Gemini Code Assist / API key)
+$env:INSTALL_GEMINI = "1"
+.\docker\sandbox.ps1 -ProjectDir C:\path\to\your-project -Rebuild
+```
+
+### GPU Mode (NVIDIA GPU Selection)
+
+On machines with one or more NVIDIA GPUs, choose which GPU(s) to assign to the sandbox (and optionally increase memory):
+
+```powershell
+# List available GPUs and their indices (GPU 0, GPU 1, ...)
+.\docker\sandbox.ps1 -ListGpus
+
+# Assign a specific GPU (e.g., GPU 1) with 8GB RAM limit
+.\docker\sandbox.ps1 -ProjectDir C:\path\to\your-project -Gpu 1 -MemLimit 8g
+
+# Assign multiple GPUs or all GPUs
+.\docker\sandbox.ps1 -ProjectDir C:\path\to\your-project -Gpu 0,1
+.\docker\sandbox.ps1 -ProjectDir C:\path\to\your-project -Gpu all
+```
+
+> On Windows Docker Desktop (WSL2), `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES` are automatically set so CUDA / PyTorch / Ollama workloads inside the container use only the selected GPU(s).
+
+### First-Time Login & Container Controls
+
+Inside the container shell (`/workspace`), sign in once with your subscription accounts (no API keys required unless you prefer pay-as-you-go):
 
 ```bash
-# Install globally
-bun install -g multiagents
+claude                       # Claude Code (Pro / Max subscription)
+codex login --device-auth    # Codex CLI (ChatGPT Plus / Pro)
+agy                          # Antigravity CLI (Google AI Pro / Ultra)
 
-# Setup (detects CLIs, configures MCP servers, starts broker)
+# Verify broker & agents, then open http://127.0.0.1:7990 on your host browser
+multiagents status
+```
+
+To stop or fully wipe the sandbox from PowerShell:
+
+```powershell
+.\docker\sandbox.ps1 -Down   # Stop container (keeps saved logins and state)
+.\docker\sandbox.ps1 -Reset  # Remove container and all volumes (full reset)
+```
+
+### Native Host Install (Alternative)
+
+If you prefer running directly on the host without Docker:
+
+```bash
+bun install -g .
 multiagents setup
-
-# Restart your Claude Code / Codex / Antigravity sessions to load MCP tools
-
-# Monitor
 multiagents dashboard
-
-# Later: upgrade to the latest release
-multiagents update
 ```
 
 ### From Claude Code (Orchestrator)
