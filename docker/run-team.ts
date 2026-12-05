@@ -13,12 +13,13 @@
 // optional runner key `stop_when_all_approved` (default true). After everyone is approved the
 // session keeps running for --grace-sec (default 30) so agents can finish post-approval steps
 // (e.g. writing a note to /out) before their drivers are closed. Exit code: 0 when every agent
-// ended approved/released, 2 when stopped by the STOP file, 3 on the time limit.
+// ended approved/released, 2 when stopped by the STOP file, 3 on the time limit, 69 when the
+// broker (started by the container entrypoint) is not reachable within 60 s.
 // docker/sandbox.ps1 -TeamSpec runs this with `docker exec` and writes RUN.md afterwards.
 import { BrokerClient } from "../shared/broker-client.ts";
 import { brokerUrl } from "../shared/broker-url.ts";
 import { TeamRunner } from "../orchestrator/team-runner.ts";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 
 const args = process.argv.slice(2);
 const timeoutIdx = args.indexOf("--timeout-min");
@@ -32,7 +33,7 @@ if (!specPath || !logDir || !Number.isFinite(timeoutMin) || timeoutMin <= 0 || !
 }
 
 mkdirSync(logDir, { recursive: true });
-const spec = JSON.parse(readFileSync(specPath, "utf8"));
+const spec = await Bun.file(specPath).json();
 const stopWhenApproved: boolean = spec.stop_when_all_approved ?? true;
 delete spec.stop_when_all_approved;
 
@@ -47,8 +48,18 @@ const event = (line: string) => {
 const broker = new BrokerClient(brokerUrl());
 const runner = new TeamRunner(broker);
 
+// The entrypoint starts the broker in the background; `docker compose up` returns before it listens.
+const brokerDeadline = Date.now() + 60_000;
+while (!(await broker.isAlive())) {
+  if (Date.now() > brokerDeadline) {
+    event(`BROKER_UNREACHABLE ${brokerUrl()} after 60s`);
+    process.exit(69);
+  }
+  await Bun.sleep(1_000);
+}
+
 const res = await runner.launchSession(spec);
-writeFileSync(`${logDir}/session.json`, JSON.stringify(res, null, 2));
+await Bun.write(`${logDir}/session.json`, JSON.stringify(res, null, 2));
 event(`LAUNCHED ${res.session_id} ${res.agents.map((a: any) => `${a.name}=slot${a.slot_id}`).join(" ")}`);
 
 const sid = res.session_id;

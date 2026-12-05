@@ -16,7 +16,12 @@ function Assert-DockerRunning {
   }
 }
 
+# Relative paths are taken from PowerShell's current location ($PWD), not the .NET process
+# directory, which Set-Location does not change.
 function Get-NormalizedPath([string]$Path) {
+  if (-not [System.IO.Path]::IsPathRooted($Path)) {
+    $Path = Join-Path (Get-Location -PSProvider FileSystem).ProviderPath $Path
+  }
   return [System.IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
 }
 
@@ -221,8 +226,10 @@ function Format-Bytes([Nullable[int64]]$Bytes) {
 
 function Get-DirSize([string]$Dir) {
   $files = @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Force -ErrorAction SilentlyContinue)
-  $sum = ($files | Measure-Object -Property Length -Sum).Sum
-  return [pscustomobject]@{ Files = $files.Count; Bytes = [int64]($(if ($sum) { $sum } else { 0 })) }
+  # An empty folder (e.g. a run aborted before the CLI started) gives no Sum property under StrictMode.
+  $bytes = [int64]0
+  foreach ($f in $files) { $bytes += $f.Length }
+  return [pscustomobject]@{ Files = $files.Count; Bytes = $bytes }
 }
 
 # Writes <OutDir>\RUN.md with the items of execution rules §9 (common across profiles).

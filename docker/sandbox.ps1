@@ -82,7 +82,7 @@ $resolved = Resolve-MountDir $ProjectDir "-ProjectDir" -AllowBroad:$AllowBroadMo
 $dataMounts = ConvertTo-DataMounts $Data
 if ($dataMounts.Count -gt 0 -and -not $OutRoot) { throw "-Data needs -OutRoot (stage 2 mounts /data and /out together)." }
 if ($TeamSpec -and -not $OutRoot) { throw "-TeamSpec needs -OutRoot: the team's logs and RUN.md go to the run's /out." }
-Assert-NoOtherSandbox -Self $container -Others @("sandbox-base") -AllowConcurrent:$AllowConcurrent
+Assert-NoOtherSandbox -Self $container -Others @($(if ($env:SANDBOX_BASE_NAME) { $env:SANDBOX_BASE_NAME } else { "sandbox-base" })) -AllowConcurrent:$AllowConcurrent
 
 # Resolve the team spec to a container path before anything starts.
 $specInContainer = $null
@@ -103,7 +103,8 @@ if ($OutRoot) {
 
 $env:SANDBOX_PROJECT_DIR = $resolved
 $env:SANDBOX_WEB_PORT = [string]$WebPort
-$memEffective = if ($MemLimit) { $MemLimit } elseif ($env:SANDBOX_MEM_LIMIT) { $env:SANDBOX_MEM_LIMIT } else { "4g" }
+# Explicit or 4g: never inherit a limit another launch left in this session's environment.
+$memEffective = if ($MemLimit) { $MemLimit } else { "4g" }
 $env:SANDBOX_MEM_LIMIT = $memEffective
 
 # Resolve optional GCP/Gemini env vars from process -> Windows User/Machine env -> docker/.env -> ~/.gemini/.env
@@ -163,54 +164,60 @@ $override = New-MountOverride -Service "sandbox" -Path $overrideFile -DataMounts
 if ($override) { $composeArgs += @("-f", $override) }
 if ($Gpu -and $Gpu.Trim().ToLower() -ne "none") { Write-Host "GPU passthrough enabled: $Gpu" -ForegroundColor Yellow }
 
-# The multiagents image is built FROM the base image, so build the base layer first.
-$baseMissing = -not (docker image ls -q $SandboxBaseImage)
-if ($Rebuild -or $baseMissing) {
-  Write-Host "Building base layer $SandboxBaseImage ..." -ForegroundColor Cyan
-  $env:SANDBOX_PROJECT_DIR = $resolved
-  & docker compose -f $SandboxBaseCompose build
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-}
-
-$upArgs = $composeArgs + @("up", "-d")
-if ($Rebuild -or $baseMissing) { $upArgs += "--build" }
-if ($TeamSpec) { $upArgs += "--force-recreate" }   # per-run container: memory peak is per run
-
-$before = if ($TeamSpec) { Get-GitSnapshot $resolved } else { $null }
+# Builds (base layer first: the multiagents image is FROM it), starts the container, then either
+# opens a shell or runs the team. Every run with -OutRoot gets RUN.md, also when a step fails.
+# -1 means "aborted before the shell/team finished" (build, start or an exception).
+$exitCode = -1
+$failure = $null
+$before = Get-GitSnapshot $resolved
 $start = Get-Date
-Write-Host "Starting multiagents sandbox for $resolved ..." -ForegroundColor Cyan
-& docker @upArgs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-if (-not $TeamSpec) {
-  Write-Host "Dashboard: http://127.0.0.1:$WebPort/?token=$dashToken" -ForegroundColor Green
-  Write-Host "Opening shell inside /workspace (type 'exit' to leave; sandbox keeps running until -Down)..." -ForegroundColor Gray
-  & docker @($composeArgs + @("exec", "-e", "MULTIAGENTS_DASHBOARD_TOKEN=", "sandbox", "bash"))
-  exit $LASTEXITCODE
-}
-
-# Non-interactive team run: wait for the broker, run the supervisor, then write RUN.md.
-$exitCode = 0
 try {
-  $ready = $false
-  foreach ($i in 1..30) {
-    docker exec $container multiagents status *> $null
-    if ($LASTEXITCODE -eq 0) { $ready = $true; break }
-    Start-Sleep -Seconds 2
+  $baseMissing = -not (docker image ls -q $SandboxBaseImage)
+  if ($Rebuild -or $baseMissing) {
+    Write-Host "Building base layer $SandboxBaseImage ..." -ForegroundColor Cyan
+    & docker compose -f $SandboxBaseCompose build
+    if ($LASTEXITCODE -ne 0) { throw "Base image build failed (exit $LASTEXITCODE)." }
   }
-  if (-not $ready) { throw "Broker inside '$container' did not come up." }
-  Write-Host "Running team $specInContainer (timeout $TimeoutMinutes min); logs in $outDir\team ..." -ForegroundColor Cyan
-  & docker exec -w /workspace $container bash -lc "git config --global --add safe.directory /workspace && bun /opt/multiagents/docker/run-team.ts '$specInContainer' /out/team --timeout-min $TimeoutMinutes"
-  $exitCode = $LASTEXITCODE
+
+  $upArgs = $composeArgs + @("up", "-d")
+  if ($Rebuild -or $baseMissing) { $upArgs += "--build" }
+  if ($outDir) { $upArgs += "--force-recreate" }   # per-run container: the memory peak is per run
+  Write-Host "Starting multiagents sandbox for $resolved ..." -ForegroundColor Cyan
+  & docker @upArgs
+  if ($LASTEXITCODE -ne 0) { throw "docker compose up failed (exit $LASTEXITCODE)." }
+
+  if (-not $TeamSpec) {
+    Write-Host "Dashboard: http://127.0.0.1:$WebPort/?token=$dashToken" -ForegroundColor Green
+    Write-Host "Opening shell inside /workspace (type 'exit' to leave; sandbox keeps running until -Down)..." -ForegroundColor Gray
+    & docker @($composeArgs + @("exec", "-e", "MULTIAGENTS_DASHBOARD_TOKEN=", "sandbox", "bash"))
+    $exitCode = $LASTEXITCODE
+  } else {
+    # run-team.ts waits for the broker the entrypoint starts. The spec path goes through an env var,
+    # so no quoting of the path inside the bash command is needed.
+    Write-Host "Running team $specInContainer (timeout $TimeoutMinutes min); logs in $outDir\team ..." -ForegroundColor Cyan
+    & docker exec -e "RUN_TEAM_SPEC=$specInContainer" -e "RUN_TEAM_TIMEOUT_MIN=$TimeoutMinutes" -w /workspace $container bash -lc 'git config --global --add safe.directory /workspace && bun /opt/multiagents/docker/run-team.ts "$RUN_TEAM_SPEC" /out/team --timeout-min "$RUN_TEAM_TIMEOUT_MIN"'
+    $exitCode = $LASTEXITCODE
+  }
+} catch {
+  $failure = $_.Exception.Message
+  throw
 } finally {
-  $end = Get-Date
-  $memPeak = Get-ContainerMemoryPeak $container
-  $after = Get-GitSnapshot $resolved
-  $extra = @("## Team", "- spec: ``$specInContainer``", "- logs: ``/out/team`` (events.log, messages.jsonl, session.json)",
-             "- run-team exit: $exitCode (0 = all approved/released, 2 = STOP file, 3 = time limit)")
-  Write-RunRecord -OutDir $outDir -RunId $RunId -Profile "multiagents (profile 2)" -Cli "team" -Workspace $resolved `
-    -DataMounts $dataMounts -Before $before -After $after -Start $start -End $end `
-    -MemPeak $memPeak -MemLimit $memEffective -ExitCode $exitCode -Extra $extra
+  if ($outDir) {
+    $end = Get-Date
+    $memPeak = Get-ContainerMemoryPeak $container
+    $after = Get-GitSnapshot $resolved
+    $extra = @()
+    if ($TeamSpec) {
+      $extra += @("## Team", "- spec: ``$specInContainer``", "- logs: ``/out/team`` (events.log, messages.jsonl, session.json)",
+                  "- run-team exit: $exitCode (0 = all approved/released, 2 = STOP file, 3 = time limit, 69 = broker not reachable, -1 = not run)")
+    } else {
+      $extra += @("## Interactive shell", "- the run was an interactive shell; exit code is the shell's (-1 = not started)")
+    }
+    if ($failure) { $extra += @("", "**Aborted:** $failure") }
+    Write-RunRecord -OutDir $outDir -RunId $RunId -Profile "multiagents (profile 2)" -Cli $(if ($TeamSpec) { "team" } else { "shell" }) `
+      -Workspace $resolved -DataMounts $dataMounts -Before $before -After $after -Start $start -End $end `
+      -MemPeak $memPeak -MemLimit $memEffective -ExitCode $exitCode -Extra $extra
+    Write-Host "RUN.md: $(Join-Path $outDir 'RUN.md') (exit $exitCode). The sandbox keeps running until -Down." -ForegroundColor Green
+  }
 }
-Write-Host "RUN.md: $(Join-Path $outDir 'RUN.md') (exit $exitCode). The sandbox keeps running until -Down." -ForegroundColor Green
 exit $exitCode

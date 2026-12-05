@@ -67,7 +67,8 @@ if ($Down) {
 
 $ws = Resolve-MountDir $Workspace "-Workspace" -AllowBroad:$AllowBroadMount
 $dataMounts = ConvertTo-DataMounts $Data
-Assert-NoOtherSandbox -Self $container -Others @("multiagents-sandbox") -AllowConcurrent:$AllowConcurrent
+$otherSandbox = if ($env:SANDBOX_NAME) { $env:SANDBOX_NAME } else { "multiagents-sandbox" }
+Assert-NoOtherSandbox -Self $container -Others @($otherSandbox) -AllowConcurrent:$AllowConcurrent
 
 $promptText = $null
 if (-not $Shell) {
@@ -93,21 +94,23 @@ if ($override) { $composeArgs += @("-f", $override) }
 $env:SANDBOX_PROJECT_DIR = $ws
 $env:SANDBOX_MEM_LIMIT = $Mem
 
-$imageMissing = -not (docker image ls -q $SandboxBaseImage)
-if ($Rebuild -or $imageMissing) {
-  Write-Host "Building $SandboxBaseImage ..." -ForegroundColor Cyan
-  & docker @($composeArgs + @("build"))
-  if ($LASTEXITCODE -ne 0) { throw "Image build failed." }
-}
-
+# Everything from the build on is inside try/finally, so a failed build or start still leaves
+# RUN.md in the run folder. -1 means "aborted before the CLI finished" (build, start or an exception).
+$exitCode = -1
+$failure = $null
+$extra = @()
 $before = Get-GitSnapshot $ws
 $start = Get-Date
-& docker @($composeArgs + @("up", "-d", "--force-recreate"))
-if ($LASTEXITCODE -ne 0) { throw "docker compose up failed." }
-
-$exitCode = 0
-$extra = @()
 try {
+  $imageMissing = -not (docker image ls -q $SandboxBaseImage)
+  if ($Rebuild -or $imageMissing) {
+    Write-Host "Building $SandboxBaseImage ..." -ForegroundColor Cyan
+    & docker @($composeArgs + @("build"))
+    if ($LASTEXITCODE -ne 0) { throw "Image build failed (exit $LASTEXITCODE)." }
+  }
+  & docker @($composeArgs + @("up", "-d", "--force-recreate"))
+  if ($LASTEXITCODE -ne 0) { throw "docker compose up failed (exit $LASTEXITCODE)." }
+
   # G1 evidence: nothing but the entrypoint's `sleep` should be running (no broker, no dashboard).
   $procs = @(docker exec $container ps -eo args --no-headers 2>$null | Where-Object { $_ -and $_ -notmatch '^ps ' })
   $hasMa = @($procs | Where-Object { $_ -match 'broker\.ts|dashboard|multiagents' }).Count -gt 0
@@ -141,7 +144,11 @@ try {
     $exitCode = $LASTEXITCODE
     if ($exitCode -eq 124) { $extra += ""; $extra += "**Timed out** after $TimeoutMinutes min." }
   }
+} catch {
+  $failure = $_.Exception.Message
+  throw
 } finally {
+  if ($failure) { $extra += ""; $extra += "**Aborted:** $failure" }
   $end = Get-Date
   $memPeak = Get-ContainerMemoryPeak $container
   $after = Get-GitSnapshot $ws

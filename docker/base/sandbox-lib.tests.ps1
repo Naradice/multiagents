@@ -76,6 +76,18 @@ try {
     Assert-True ($null -eq (New-MountOverride -Service "base" -Path $p)) "returns null"
     Assert-True (-not (Test-Path -LiteralPath $p)) "stale file removed"
   }
+  Check "out: a relative -OutRoot is taken from `$PWD, not the .NET process directory" {
+    Push-Location $tmp
+    try {
+      $out = New-RunOutDir -OutRoot "rel-runs" -RunId "20261206-1300_rel" -Workspace $ws -DataMounts @()
+      Assert-True ($out -eq (Get-NormalizedPath (Join-Path $tmp "rel-runs\20261206-1300_rel"))) "got $out"
+    } finally { Pop-Location }
+  }
+  Check "size: an empty run folder counts as 0 files, 0 bytes" {
+    $empty = Join-Path $tmp "empty"; New-Item -ItemType Directory -Path $empty | Out-Null
+    $s = Get-DirSize $empty
+    Assert-True ($s.Files -eq 0 -and $s.Bytes -eq 0) "got $($s.Files) files, $($s.Bytes) bytes"
+  }
   Check "override: single quotes in paths are escaped" {
     Assert-True ((ConvertTo-YamlString "C:\a'b") -eq "'C:\a''b'") "yaml quoting"
   }
