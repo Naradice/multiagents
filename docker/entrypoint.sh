@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
+# multiagents layer entrypoint: start the broker and dashboard, then run the base entrypoint.
 set -euo pipefail
 
-# Unset empty API key / GCP project env vars so CLIs cleanly use subscription OAuth login.
-[ -z "${ANTHROPIC_API_KEY:-}" ] && unset ANTHROPIC_API_KEY
-[ -z "${OPENAI_API_KEY:-}" ] && unset OPENAI_API_KEY
-[ -z "${GEMINI_API_KEY:-}" ] && unset GEMINI_API_KEY
-[ -z "${GOOGLE_CLOUD_PROJECT:-}" ] && unset GOOGLE_CLOUD_PROJECT
-[ -z "${GOOGLE_CLOUD_LOCATION:-}" ] && unset GOOGLE_CLOUD_LOCATION
+# Unset empty API key / GCP project env vars before anything (broker, dashboard) inherits them.
+for _k in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_CLOUD_PROJECT GOOGLE_CLOUD_LOCATION; do
+  [ -z "${!_k:-}" ] && unset "$_k"
+done
+unset _k
 
 # Capture dashboard token for the dashboard server only; unset before starting broker/shell.
 DASH_TOKEN="${MULTIAGENTS_DASHBOARD_TOKEN:-}"
@@ -29,4 +29,4 @@ if [ "${MULTIAGENTS_START_DASHBOARD:-1}" = "1" ]; then
 fi
 unset DASH_TOKEN
 
-exec "$@"
+exec /opt/sandbox-base/entrypoint.sh "$@"

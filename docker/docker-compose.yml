@@ -1,63 +1,33 @@
+# multiagents layer (profile 2). Inherits the hardened container, limits, project mount and
+# CLI login volumes from the base layer (docker/base/docker-compose.yml) and adds the broker
+# state volume, the dashboard port and the multiagents settings. sandbox.ps1 builds the base
+# image first; the stage-2 mounts (/data, /out) come from the same generated override as profile 1.
 services:
   sandbox:
+    extends:
+      file: base/docker-compose.yml
+      service: base
     build:
       context: ..
       dockerfile: docker/Dockerfile
       args:
-        INSTALL_CLAUDE: "${INSTALL_CLAUDE:-1}"
-        INSTALL_CODEX: "${INSTALL_CODEX:-1}"
-        INSTALL_AGY: "${INSTALL_AGY:-1}"
-        INSTALL_GEMINI: "${INSTALL_GEMINI:-0}"
+        BASE_IMAGE: "sandbox-base:local"
     image: multiagents-sandbox:local
     container_name: "${SANDBOX_NAME:-multiagents-sandbox}"
-    # Pin hostname so Gemini CLI's FileTokenStorage (which salts its encryption key with os.hostname())
-    # can decrypt saved OAuth tokens in gemini_auth across container recreations.
-    hostname: "${SANDBOX_HOSTNAME:-multiagents-sandbox}"
-    init: true
-    stdin_open: true
-    tty: true
 
-    # Hardening: drop all Linux capabilities and prevent privilege escalation
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 256
-    mem_limit: "${SANDBOX_MEM_LIMIT:-4g}"
-    cpus: "${SANDBOX_CPUS:-4}"
-
-    # Expose ONLY the single target project directory as /workspace.
-    # Named volumes persist Broker state and Claude/Codex subscription logins across restarts.
     volumes:
-      - "${SANDBOX_PROJECT_DIR:?Set SANDBOX_PROJECT_DIR to the target project folder}:/workspace"
       - multiagents_state:/home/agent/.multiagents
-      - claude_auth:/home/agent/.claude
-      - codex_auth:/home/agent/.codex
-      - gemini_auth:/home/agent/.gemini
 
     # Publish dashboard ONLY to host loopback (avoids colliding with host :7900)
     ports:
       - "127.0.0.1:${SANDBOX_WEB_PORT:-7990}:7900"
 
-    # Allows reaching host services like review_pipelines via http://host.docker.internal:8765
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-
     environment:
-      - CLAUDE_CONFIG_DIR=/home/agent/.claude
-      - NO_BROWSER=true
       # Claude Code is installed globally as root, so the non-root `agent` user cannot
       # self-update it inside the container (by design — rebuild the image with `-Rebuild`
       # to upgrade CLIs). Left commented out by default so update availability stays visible;
       # uncomment to silence the "Auto-update failed: no write permission to npm prefix" warning.
       # - DISABLE_AUTOUPDATER=1
-      # Forward API keys & GCP project ONLY if defined on the host (never set empty strings like `=""`,
-      # which makes headless `claude -p` fail with "Invalid API key · Fix external API key").
-      - ANTHROPIC_API_KEY
-      - OPENAI_API_KEY
-      - GEMINI_API_KEY
-      - GOOGLE_CLOUD_PROJECT
-      - GOOGLE_CLOUD_LOCATION
       - MULTIAGENTS_WEB_HOST=0.0.0.0
       - MULTIAGENTS_NO_OPEN=1
       - MULTIAGENTS_ALLOWED_WORKSPACE_ROOT=/workspace
@@ -73,8 +43,13 @@ services:
       # here, as it already is for Claude (--dangerously-skip-permissions).
       - MULTIAGENTS_CODEX_SANDBOX=${MULTIAGENTS_CODEX_SANDBOX:-danger-full-access}
 
+# Same names as the base layer (and as the volumes this project created before the split).
 volumes:
   multiagents_state:
+    name: "${SANDBOX_VOLUME_PREFIX:-docker}_multiagents_state"
   claude_auth:
+    name: "${SANDBOX_VOLUME_PREFIX:-docker}_claude_auth"
   codex_auth:
+    name: "${SANDBOX_VOLUME_PREFIX:-docker}_codex_auth"
   gemini_auth:
+    name: "${SANDBOX_VOLUME_PREFIX:-docker}_gemini_auth"

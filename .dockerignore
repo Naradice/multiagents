@@ -6,3 +6,4 @@ node_modules
 *.sqlite3
 docker/.env
 docker/.gpu-override.yml
+docker/.mount-override.yml
