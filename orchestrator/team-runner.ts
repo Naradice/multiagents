@@ -14,7 +14,7 @@ import { findExecutable } from "../shared/executable.ts";
 import { resolveAgentConfigFromTemplate, VALID_TEMPLATE_AGENT_TYPES, type AgentConfigInput } from "../shared/templates.ts";
 import { isPathWithinRoot } from "../dashboard/security.ts";
 import type { AgentLaunchConfig, LaunchableAgentType } from "../shared/types.ts";
-import { getGitRoot, log, slugify } from "../shared/utils.ts";
+import { ensureGitRoot, log, slugify } from "../shared/utils.ts";
 import { deliverPendingMessages, type DriverSlot } from "./delivery.ts";
 import { announceNewMember, detectAgent, launchAgent, type LaunchResult } from "./launcher.ts";
 import {
@@ -302,13 +302,7 @@ export class TeamRunner {
       fs.mkdirSync(projectDir, { recursive: true });
     }
 
-    let gitRoot = await getGitRoot(projectDir);
-    if (!gitRoot) {
-      try {
-        const initProc = Bun.spawnSync(["git", "init"], { cwd: projectDir });
-        if (initProc.exitCode === 0) gitRoot = projectDir;
-      } catch { /* optional */ }
-    }
+    const gitRoot = await ensureGitRoot(projectDir, LOG_PREFIX);
 
     let sessionId = slugify(sessionName) || `session-${Date.now()}`;
     try {

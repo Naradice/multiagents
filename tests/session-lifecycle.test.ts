@@ -11,6 +11,7 @@
  */
 
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
+import { fileURLToPath } from "node:url";
 
 const BROKER_PORT = 17899; // Use a non-default port to avoid conflicts
 const BROKER_URL = `http://127.0.0.1:${BROKER_PORT}`;
@@ -32,7 +33,7 @@ async function post(path: string, body: any): Promise<any> {
 
 beforeAll(async () => {
   // Start a fresh broker on a test-specific port with temp db
-  const brokerPath = new URL("../broker.ts", import.meta.url).pathname;
+  const brokerPath = fileURLToPath(new URL("../broker.ts", import.meta.url));
   const tmpDb = `/tmp/multiagents-test-${Date.now()}.db`;
   brokerProc = Bun.spawn(["bun", brokerPath], {
     env: { ...process.env, MULTIAGENTS_PORT: String(BROKER_PORT), MULTIAGENTS_DB: tmpDb },
@@ -198,6 +199,39 @@ describe("Approval workflow", () => {
 
     expect(result.ok).toBe(true);
     expect(result.task_state).toBe("approved");
+  });
+});
+
+describe("Reviewer completion on approve", () => {
+  test("the reviewer's last approval completes its own task too (no signal_done needed)", async () => {
+    const sessionId = uid("session");
+    await post("/sessions/create", { id: sessionId, name: "approve-ends-reviewer", project_dir: "/tmp/test-lifecycle" });
+    const engineerSlot = await post("/slots/create", { session_id: sessionId, display_name: "Engineer", agent_type: "claude", role: "Research Software Engineer" });
+    const reviewerSlot = await post("/slots/create", { session_id: sessionId, display_name: "Reviewer", agent_type: "claude", role: "Code Reviewer" });
+    const engineerPeer = await post("/register", { agent_type: "claude", pid: 40001 + testCounter, cwd: "/tmp/test-lifecycle", summary: "", session_id: sessionId, slot_id: engineerSlot.id });
+    const reviewerPeer = await post("/register", { agent_type: "claude", pid: 50001 + testCounter, cwd: "/tmp/test-lifecycle", summary: "", session_id: sessionId, slot_id: reviewerSlot.id });
+    await post("/slots/update", { id: reviewerSlot.id, task_state: "working" });
+
+    await post("/lifecycle/signal-done", { peer_id: engineerPeer.id, session_id: sessionId, summary: "E3 report ready." });
+    const result = await post("/lifecycle/approve", { peer_id: reviewerPeer.id, session_id: sessionId, target_slot_id: engineerSlot.id, message: "0 blocking" });
+
+    expect(result.task_state).toBe("approved");
+    expect(result.approver_task_state).toBe("approved");
+    expect((await post("/slots/get", { id: reviewerSlot.id })).task_state).toBe("approved");
+    expect((await post("/slots/get", { id: engineerSlot.id })).task_state).toBe("approved");
+  });
+
+  test("a reviewer with others still to review keeps working after one approval", async () => {
+    const { session, engineer, reviewer, designer } = await createTestSession();
+    await post("/slots/update", { id: reviewer.slot.id, task_state: "working" });
+    await post("/slots/update", { id: designer.slot.id, task_state: "working" });
+    await post("/lifecycle/signal-done", { peer_id: engineer.peer.id, session_id: session.id, summary: "done" });
+
+    const result = await post("/lifecycle/approve", { peer_id: reviewer.peer.id, session_id: session.id, target_slot_id: engineer.slot.id });
+
+    expect(result.task_state).toBe("approved");
+    expect(result.approver_task_state).toBeUndefined();
+    expect((await post("/slots/get", { id: reviewer.slot.id })).task_state).toBe("working");
   });
 });
 

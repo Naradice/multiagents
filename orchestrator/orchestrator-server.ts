@@ -18,7 +18,7 @@ import * as fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { BrokerClient } from "../shared/broker-client.ts";
 import type { AgentLaunchConfig, AgentType } from "../shared/types.ts";
-import { log, getGitRoot, slugify, formatDuration, safeJsonParse } from "../shared/utils.ts";
+import { log, ensureGitRoot, slugify, formatDuration, safeJsonParse } from "../shared/utils.ts";
 import {
   GUARDRAIL_CHECK_INTERVAL,
   CONFLICT_CHECK_INTERVAL,
@@ -822,15 +822,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         }
 
         // Init git if not already a repo (needed for file coordination, but session works without it)
-        let gitRoot = await getGitRoot(project_dir);
-        if (!gitRoot) {
-          try {
-            const initProc = Bun.spawnSync(["git", "init"], { cwd: project_dir });
-            if (initProc.exitCode === 0) {
-              gitRoot = project_dir;
-            }
-          } catch { /* git not installed — session still works without it */ }
-        }
+        const gitRoot = await ensureGitRoot(project_dir, LOG_PREFIX);
 
         // Create session in broker
         await brokerClient.createSession({

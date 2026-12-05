@@ -281,6 +281,11 @@ if (addColumn("ALTER TABLE messages ADD COLUMN acked_at TEXT")) {
 
 // --- Context snapshot builder ---
 
+/** Roles that review others' work (and approve themselves on signal_done). */
+function isReviewerLikeRole(role: string | null | undefined): boolean {
+  return !!role && /qa|review|test|lead/i.test(role);
+}
+
 function parseSnapshot(raw: string | null | undefined): Record<string, unknown> {
   if (!raw) return {};
   try {
@@ -1589,11 +1594,35 @@ Bun.serve({
           }
 
           const remaining = [...reviewRoles].filter(r => !approverRoles.has(r));
-          const statusMsg = newState === "approved"
+          let statusMsg = newState === "approved"
             ? "All required approvals received."
             : `Approval recorded (${approverRole}). Still waiting for: ${remaining.join(", ")}.`;
 
-          return Response.json({ ok: true, task_state: newState, approvals: approverRoles.size, required: reviewRoles.size, message: statusMsg });
+          // A reviewer's own work ends with its last approval: once nobody it
+          // could review is left unapproved, every reviewer that approved in
+          // this session is done too, so the session can end without each of
+          // them also calling signal_done.
+          let approverTaskState: string | undefined;
+          if (newState === "approved" && approverSlot && isReviewerLikeRole(approverSlot.role)) {
+            const sessionSlots = db.query("SELECT id, role, task_state FROM slots WHERE session_id = ?").all(session_id) as { id: number; role: string | null; task_state: string }[];
+            const reviewees = sessionSlots.filter((s) => !isReviewerLikeRole(s.role));
+            const nothingLeftToReview = reviewees.length > 0 && reviewees.every((s) => s.task_state === "approved" || s.task_state === "released");
+            if (nothingLeftToReview) {
+              const approvers = new Set(
+                (db.query("SELECT DISTINCT from_slot_id FROM messages WHERE session_id = ? AND msg_type = 'approval' AND from_slot_id IS NOT NULL").all(session_id) as { from_slot_id: number }[])
+                  .map((r) => r.from_slot_id),
+              );
+              for (const s of sessionSlots) {
+                if (isReviewerLikeRole(s.role) && approvers.has(s.id) && s.task_state !== "approved" && s.task_state !== "released") {
+                  db.run("UPDATE slots SET task_state = 'approved' WHERE id = ?", [s.id]);
+                }
+              }
+              approverTaskState = "approved";
+              statusMsg += " Nothing is left to review, so your own task is complete as well (task_state=approved).";
+            }
+          }
+
+          return Response.json({ ok: true, task_state: newState, approvals: approverRoles.size, required: reviewRoles.size, message: statusMsg, ...(approverTaskState ? { approver_task_state: approverTaskState } : {}) });
         }
 
         case "/lifecycle/release": {

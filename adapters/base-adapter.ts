@@ -1501,7 +1501,8 @@ export abstract class BaseAdapter {
     // Immediate self-poll to pick up any responses
     this.pollLoop().catch(() => {});
     return {
-      content: [{ type: "text", text: `Approved ${targetSlot.display_name || targetSlot.role}. Task state: ${result.task_state}` }],
+      content: [{ type: "text", text: `Approved ${targetSlot.display_name || targetSlot.role}. Task state: ${result.task_state}` +
+        (result.approver_task_state === "approved" ? ". Nothing is left to review — your own task is approved too; no signal_done needed." : "") }],
     };
   }
 
