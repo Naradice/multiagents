@@ -28,3 +28,4 @@ Thumbs.db
 # Docker sandbox secrets & generated overrides
 docker/.env
 docker/.gpu-override.yml
+docker/.mount-override.yml

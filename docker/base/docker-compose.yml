@@ -1,0 +1,65 @@
+# Base layer (profile 1): one hardened container with the coding-agent CLIs, nothing else.
+# Normally driven by docker/base/run.ps1, which adds the stage-2 mounts (/data read-only,
+# /out per run) through a generated override file. The multiagents layer
+# (docker/docker-compose.yml) `extends` the `base` service below.
+name: sandbox-base
+
+services:
+  base:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_CLAUDE: "${INSTALL_CLAUDE:-1}"
+        INSTALL_CODEX: "${INSTALL_CODEX:-1}"
+        INSTALL_AGY: "${INSTALL_AGY:-1}"
+        INSTALL_GEMINI: "${INSTALL_GEMINI:-0}"
+    image: sandbox-base:local
+    container_name: "${SANDBOX_BASE_NAME:-sandbox-base}"
+    # Pin hostname so Gemini CLI's FileTokenStorage (which salts its encryption key with os.hostname())
+    # can decrypt saved OAuth tokens in gemini_auth across container recreations.
+    hostname: "${SANDBOX_HOSTNAME:-multiagents-sandbox}"
+    init: true
+    stdin_open: true
+    tty: true
+
+    # Hardening: drop all Linux capabilities and prevent privilege escalation
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: "${SANDBOX_MEM_LIMIT:-4g}"
+    cpus: "${SANDBOX_CPUS:-4}"
+
+    # Only the single target project is visible (/workspace). CLI logins live in named
+    # volumes shared with the multiagents layer, so one login serves both profiles.
+    volumes:
+      - "${SANDBOX_PROJECT_DIR:?Set SANDBOX_PROJECT_DIR to the target project folder}:/workspace"
+      - claude_auth:/home/agent/.claude
+      - codex_auth:/home/agent/.codex
+      - gemini_auth:/home/agent/.gemini
+
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+    environment:
+      - CLAUDE_CONFIG_DIR=/home/agent/.claude
+      - NO_BROWSER=true
+      # Forward API keys & GCP project ONLY if defined on the host (never set empty strings like `=""`,
+      # which makes headless `claude -p` fail with "Invalid API key · Fix external API key").
+      - ANTHROPIC_API_KEY
+      - OPENAI_API_KEY
+      - GEMINI_API_KEY
+      - GOOGLE_CLOUD_PROJECT
+      - GOOGLE_CLOUD_LOCATION
+
+# Explicit names: the volumes were first created by the multiagents compose project `docker`,
+# and both profiles must reuse the same logins. Override the prefix only for a separate set.
+volumes:
+  claude_auth:
+    name: "${SANDBOX_VOLUME_PREFIX:-docker}_claude_auth"
+  codex_auth:
+    name: "${SANDBOX_VOLUME_PREFIX:-docker}_codex_auth"
+  gemini_auth:
+    name: "${SANDBOX_VOLUME_PREFIX:-docker}_gemini_auth"

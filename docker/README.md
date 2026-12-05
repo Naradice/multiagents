@@ -2,6 +2,60 @@
 
 Windows ホストの他フォルダを隔離した状態で `multiagents`（Broker + Claude Code / Codex CLI + Web ダッシュボード）を実行するための Docker テンプレートです。
 
+## 構成（2つの層）
+
+| 層 | 場所 | image / コンテナ | 中身 |
+|---|---|---|---|
+| ベースの層（プロファイル①） | `docker/base/` | `sandbox-base:local` / `sandbox-base` | CLI（Claude / Codex / agy）、非 root、`cap_drop: ALL`、メモリ・CPU・PID の上限、認証のボリューム、`/data`・`/out` のマウント、GPU の指定。**multiagents のコードを含まない**（build context が `docker/base` だけ） |
+| multiagents の層（プロファイル②） | `docker/` | `multiagents-sandbox:local` / `multiagents-sandbox` | `FROM sandbox-base:local` に、このリポジトリ（`/opt/multiagents`）、Broker、ダッシュボードを足したもの。compose は `extends` でベースのサービスを引き継ぐ |
+
+- 認証のボリューム（`docker_claude_auth`、`docker_codex_auth`、`docker_gemini_auth`）は①と②で共有します（名前を固定。①の起動時に「created for project "docker"」という警告が出ますが、同じボリュームを使っているだけです）。
+- 同時に動かすサンドボックスは1つ（WSL2 のメモリのため）。もう一方が動いていると、起動の前に止まります（`-AllowConcurrent` で外せます）。
+- `sandbox.ps1 -Rebuild` はベースの層から順に作り直します。素の `docker compose build` を使うときは、先に `docker/base/docker-compose.yml` を build してください。
+- 共通の処理（マウントのガード、実行 ID、`/data`・`/out`、GPU、`RUN.md`）は `docker/base/sandbox-lib.ps1` にあり、①と②の両方が使います。確認：`pwsh -File docker/base/sandbox-lib.tests.ps1`（`bun test` からも実行）。
+
+## プロファイル①：コンテナ1つ＋CLI 1つ（`docker/base/run.ps1`）
+
+Broker もチームも使わず、CLI を非対話で1回動かします。実行ごとにコンテナを作り直し、終わったら止めます（ボリュームは残す）。
+
+```powershell
+.\docker\base\run.ps1 -Workspace C:\AIWS\research\sandbox\<研究> `
+    -Data <名前>=D:\Data\<研究>\datasets\<名前>\<版> `
+    -OutRoot D:\Data\<研究>\runs -RunName <短い名前> -PromptFile .\task.md
+# ログインだけしたいとき（出力フォルダなし）
+.\docker\base\run.ps1 -Workspace C:\AIWS\research\sandbox\<研究> -Shell
+```
+
+計画の frontmatter の `executor:` と引数の対応：
+
+| `executor:` のキー | 引数 | 備考 |
+|---|---|---|
+| `profile: base` | `docker/base/run.ps1` | `multiagents` なら `docker/sandbox.ps1 -TeamSpec` |
+| `cli` | `-Cli claude\|codex` | `codex` は 2026-12-29 以降に確認（未確認） |
+| `stage: 2` | `-OutRoot`（と `-Data`） | 段階1は `sandbox.ps1` を `-OutRoot` なしで |
+| `workspace` | `-Workspace` | sandbox の clone。`/workspace` にマウント |
+| `data[].name` / `data[].path` | `-Data name=path,...` | 宣言したものだけ、`/data/<name>` に読み取り専用 |
+| `run_id` | `-RunId <ID>` / `auto`＋`-RunName` | `<YYYYMMDD-HHMM>_<短い名前>[_sm<ID>]` |
+| `mem` | `-Mem 4g` | 既定 4g |
+| `gpu` | `-Gpu none\|0\|1\|all` | |
+| `push: host` | （なし） | コンテナの中からは push しない。ホストの担当が作業ブランチを push |
+
+- `/out` は `<OutRoot>\<実行 ID>`。**既にあれば何も始めずに止まります**。作業先やデータの中は指定できません。
+- `/out` には `PROMPT.md`、CLI の出力（`cli.jsonl`、`cli.stderr`）、終わった後にホストが書く `RUN.md`（実行 ID、作業先の commit の前後と一覧、`.git/config` が変わっていないか、時間、cgroup のメモリの最大、出力の大きさ、起動時のプロセス）が残ります。
+- git はコンテナの中のグローバル設定で `safe.directory` を許可します（作業先の `.git/config` は変えません）。
+
+## プロファイル②で `/data`・`/out` を使う（`sandbox.ps1`）
+
+```powershell
+# 段階2のマウントで、チームを非対話で1回動かす（全員 approved で終わり、RUN.md を書く）
+.\docker\sandbox.ps1 -ProjectDir C:\AIWS\research\sandbox\<研究> `
+    -Data <名前>=D:\Data\<研究>\datasets\<名前>\<版> -OutRoot D:\Data\<研究>\runs -RunName <短い名前> `
+    -TeamSpec C:\AIWS\research\sandbox\<研究>\<spec>.json
+```
+
+- `-TeamSpec` は `create_team` と同じ形の JSON（`project_dir`、`agents`、`plan` など）。`-ProjectDir` の中に置きます。コンテナの中で `docker/run-team.ts` が TeamRunner を動かし、ログを `/out/team/` に書きます（ホストの `multiagents-orch` はホストの Broker につながるため使いません）。
+- `-TeamSpec` なしなら、これまでどおり対話のシェルが開きます。
+
 ## 隔離される内容
 - コンテナから見えるホストファイルは **`-ProjectDir` で指定した 1 プロジェクトのみ**（`/workspace`）。`C:\Users` や他の `C:\AIWS` フォルダは物理的に不可視。
 - 非 root ユーザー（`agent`）・`cap_drop: [ALL]`・`no-new-privileges: true`・メモリ/CPU/PID 上限付きで起動。

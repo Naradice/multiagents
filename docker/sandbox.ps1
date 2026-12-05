@@ -1,11 +1,20 @@
 <#
 .SYNOPSIS
-  Launch or manage an isolated Docker sandbox for multiagents.
+  Launch or manage the multiagents Docker sandbox (profile 2), built on the base layer (docker/base).
+
+.DESCRIPTION
+  Stage 1: -ProjectDir only (the project at /workspace).
+  Stage 2: add -OutRoot (and -Data name=path,...): /data/<name> read-only, /out = <OutRoot>\<run ID>,
+  which must not exist yet. Same mounts and guards as profile 1 (docker/base/run.ps1).
+  -TeamSpec <spec.json> runs a team non-interactively inside the container (docker/run-team.ts),
+  waits until every agent is approved/released, then writes RUN.md into /out. The spec file must
+  be inside -ProjectDir (pass its host path).
 
 .EXAMPLE
   .\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project
   .\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project -Gpu 1 -MemLimit 8g
-  .\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project -Gpu all -Rebuild
+  .\docker\sandbox.ps1 -ProjectDir C:\AIWS\research\sandbox\ds -Data mnist=D:\Data\ds\datasets\mnist\v1 `
+      -OutRoot D:\Data\ds\runs -RunName ds-e0 -TeamSpec C:\AIWS\research\sandbox\ds\work\spec_e0.json
   .\docker\sandbox.ps1 -ListGpus
   .\docker\sandbox.ps1 -Down
   .\docker\sandbox.ps1 -Reset
@@ -15,16 +24,27 @@ param(
   [int]$WebPort = 7990,
   [string]$Gpu = "none",
   [string]$MemLimit = "",
+  [string[]]$Data = @(),
+  [string]$OutRoot,
+  [string]$RunId = "auto",
+  [string]$RunName,
+  [string]$TeamSpec,
+  [int]$TimeoutMinutes = 120,
   [switch]$ListGpus,
   [switch]$Rebuild,
   [switch]$Down,
   [switch]$Reset,
+  [switch]$AllowConcurrent,
   [switch]$AllowBroadMount
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "base\sandbox-lib.ps1")
+
 $composeFile = Join-Path $PSScriptRoot "docker-compose.yml"
-$gpuOverrideFile = Join-Path $PSScriptRoot ".gpu-override.yml"
+$overrideFile = Join-Path $PSScriptRoot ".mount-override.yml"
+$legacyGpuOverride = Join-Path $PSScriptRoot ".gpu-override.yml"
+$container = if ($env:SANDBOX_NAME) { $env:SANDBOX_NAME } else { "multiagents-sandbox" }
 
 if ($ListGpus) {
   if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
@@ -35,20 +55,12 @@ if ($ListGpus) {
   exit 0
 }
 
-function Assert-DockerRunning {
-  $null = docker info --format '{{.ServerVersion}}' 2>$null
-  if ($LASTEXITCODE -ne 0) {
-    Write-Error "Docker daemon is not running. Start Docker Desktop first, then re-run this script."
-    exit 1
-  }
-}
-
 Assert-DockerRunning
 
 if ($Reset) {
   $env:SANDBOX_PROJECT_DIR = if ($ProjectDir) { $ProjectDir } else { $PSScriptRoot }
   docker compose -f $composeFile down -v --remove-orphans
-  Remove-Item -LiteralPath $gpuOverrideFile -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $overrideFile, $legacyGpuOverride -Force -ErrorAction SilentlyContinue
   Write-Host "Sandbox container and all volumes (including auth & state) wiped." -ForegroundColor Green
   exit 0
 }
@@ -56,7 +68,7 @@ if ($Reset) {
 if ($Down) {
   $env:SANDBOX_PROJECT_DIR = if ($ProjectDir) { $ProjectDir } else { $PSScriptRoot }
   docker compose -f $composeFile down
-  Remove-Item -LiteralPath $gpuOverrideFile -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $overrideFile, $legacyGpuOverride -Force -ErrorAction SilentlyContinue
   Write-Host "Sandbox stopped (auth & state volumes preserved)." -ForegroundColor Green
   exit 0
 }
@@ -66,24 +78,34 @@ if (-not $ProjectDir) {
   exit 1
 }
 
-$resolved = (Resolve-Path -LiteralPath $ProjectDir).Path.TrimEnd('\')
-$blockedRoots = @(
-  "C:",
-  $env:USERPROFILE.TrimEnd('\'),
-  "C:\Users",
-  "C:\AIWS",
-  "C:\AIWS\tools"
-)
-if (-not $AllowBroadMount -and ($blockedRoots -contains $resolved)) {
-  Write-Error "Refusing to mount broad directory '$resolved'. Pass a specific project subfolder (or -AllowBroadMount to override)."
-  exit 1
+$resolved = Resolve-MountDir $ProjectDir "-ProjectDir" -AllowBroad:$AllowBroadMount
+$dataMounts = ConvertTo-DataMounts $Data
+if ($dataMounts.Count -gt 0 -and -not $OutRoot) { throw "-Data needs -OutRoot (stage 2 mounts /data and /out together)." }
+if ($TeamSpec -and -not $OutRoot) { throw "-TeamSpec needs -OutRoot: the team's logs and RUN.md go to the run's /out." }
+Assert-NoOtherSandbox -Self $container -Others @($(if ($env:SANDBOX_BASE_NAME) { $env:SANDBOX_BASE_NAME } else { "sandbox-base" })) -AllowConcurrent:$AllowConcurrent
+
+# Resolve the team spec to a container path before anything starts.
+$specInContainer = $null
+if ($TeamSpec) {
+  $specFull = Get-NormalizedPath (Resolve-Path -LiteralPath $TeamSpec).Path
+  if (-not (Test-PathInside $specFull $resolved)) {
+    throw "-TeamSpec '$specFull' must be inside -ProjectDir '$resolved' so the container can read it."
+  }
+  $specInContainer = "/workspace/" + ($specFull.Substring($resolved.Length).TrimStart('\') -replace '\\', '/')
+}
+
+$outDir = $null
+if ($OutRoot) {
+  if ($RunId -eq "auto") { $RunId = New-RunId $RunName }
+  $outDir = New-RunOutDir -OutRoot $OutRoot -RunId $RunId -Workspace $resolved -DataMounts $dataMounts
+  Write-Host "Run $RunId -> $outDir" -ForegroundColor Cyan
 }
 
 $env:SANDBOX_PROJECT_DIR = $resolved
 $env:SANDBOX_WEB_PORT = [string]$WebPort
-if ($MemLimit) {
-  $env:SANDBOX_MEM_LIMIT = $MemLimit
-}
+# Explicit or 4g: never inherit a limit another launch left in this session's environment.
+$memEffective = if ($MemLimit) { $MemLimit } else { "4g" }
+$env:SANDBOX_MEM_LIMIT = $memEffective
 
 # Resolve optional GCP/Gemini env vars from process -> Windows User/Machine env -> docker/.env -> ~/.gemini/.env
 # (Docker Compose value-less `- VAR` only reads process env, not .env files.)
@@ -137,53 +159,65 @@ if (-not $env:MULTIAGENTS_DASHBOARD_TOKEN) {
 $dashToken = $env:MULTIAGENTS_DASHBOARD_TOKEN
 
 $composeArgs = @("compose", "-f", $composeFile)
-$gpuSpec = $Gpu.Trim()
-if ($gpuSpec -and $gpuSpec.ToLower() -ne "none") {
-  $envLines = @(
-    '      CUDA_DEVICE_ORDER: "PCI_BUS_ID"'
-  )
-  if ($gpuSpec.ToLower() -eq "all") {
-    $deviceBlock = "            count: all"
-  } else {
-    $ids = $gpuSpec.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ }
-    if ($ids.Count -eq 0) {
-      Write-Error "Invalid -Gpu value '$Gpu'. Use 'none', 'all', or GPU index/UUID list such as '0', '1', or '0,1'."
-      exit 1
-    }
-    $idYaml = ($ids | ForEach-Object { "'$_'" }) -join ", "
-    $deviceBlock = "            device_ids: [$idYaml]"
-    # On Windows Docker Desktop (WSL2 /dev/dxg), nvidia-smi lists all host GPUs;
-    # CUDA_VISIBLE_DEVICES ensures CUDA/PyTorch/Ollama workloads only see the chosen GPU(s).
-    $envLines += "      CUDA_VISIBLE_DEVICES: `"$($ids -join ',')`""
+Remove-Item -LiteralPath $legacyGpuOverride -Force -ErrorAction SilentlyContinue
+$override = New-MountOverride -Service "sandbox" -Path $overrideFile -DataMounts $dataMounts -OutDir $outDir -Gpu $Gpu
+if ($override) { $composeArgs += @("-f", $override) }
+if ($Gpu -and $Gpu.Trim().ToLower() -ne "none") { Write-Host "GPU passthrough enabled: $Gpu" -ForegroundColor Yellow }
+
+# Builds (base layer first: the multiagents image is FROM it), starts the container, then either
+# opens a shell or runs the team. Every run with -OutRoot gets RUN.md, also when a step fails.
+# -1 means "aborted before the shell/team finished" (build, start or an exception).
+$exitCode = -1
+$failure = $null
+$before = Get-GitSnapshot $resolved
+$start = Get-Date
+try {
+  $baseMissing = -not (docker image ls -q $SandboxBaseImage)
+  if ($Rebuild -or $baseMissing) {
+    Write-Host "Building base layer $SandboxBaseImage ..." -ForegroundColor Cyan
+    & docker compose -f $SandboxBaseCompose build
+    if ($LASTEXITCODE -ne 0) { throw "Base image build failed (exit $LASTEXITCODE)." }
   }
 
-  $overrideContent = @(
-    "services:",
-    "  sandbox:",
-    "    environment:",
-    ($envLines -join "`n"),
-    "    deploy:",
-    "      resources:",
-    "        reservations:",
-    "          devices:",
-    "            - driver: nvidia",
-    $deviceBlock,
-    "              capabilities: [gpu]"
-  ) -join "`n"
-  Set-Content -LiteralPath $gpuOverrideFile -Value ($overrideContent + "`n") -Encoding UTF8
-  $composeArgs += @("-f", $gpuOverrideFile)
-  Write-Host "GPU passthrough enabled: $gpuSpec" -ForegroundColor Yellow
-} else {
-  Remove-Item -LiteralPath $gpuOverrideFile -Force -ErrorAction SilentlyContinue
+  $upArgs = $composeArgs + @("up", "-d")
+  if ($Rebuild -or $baseMissing) { $upArgs += "--build" }
+  if ($outDir) { $upArgs += "--force-recreate" }   # per-run container: the memory peak is per run
+  Write-Host "Starting multiagents sandbox for $resolved ..." -ForegroundColor Cyan
+  & docker @upArgs
+  if ($LASTEXITCODE -ne 0) { throw "docker compose up failed (exit $LASTEXITCODE)." }
+
+  if (-not $TeamSpec) {
+    Write-Host "Dashboard: http://127.0.0.1:$WebPort/?token=$dashToken" -ForegroundColor Green
+    Write-Host "Opening shell inside /workspace (type 'exit' to leave; sandbox keeps running until -Down)..." -ForegroundColor Gray
+    & docker @($composeArgs + @("exec", "-e", "MULTIAGENTS_DASHBOARD_TOKEN=", "sandbox", "bash"))
+    $exitCode = $LASTEXITCODE
+  } else {
+    # run-team.ts waits for the broker the entrypoint starts. The spec path goes through an env var,
+    # so no quoting of the path inside the bash command is needed.
+    Write-Host "Running team $specInContainer (timeout $TimeoutMinutes min); logs in $outDir\team ..." -ForegroundColor Cyan
+    & docker exec -e "RUN_TEAM_SPEC=$specInContainer" -e "RUN_TEAM_TIMEOUT_MIN=$TimeoutMinutes" -w /workspace $container bash -lc 'git config --global --add safe.directory /workspace && bun /opt/multiagents/docker/run-team.ts "$RUN_TEAM_SPEC" /out/team --timeout-min "$RUN_TEAM_TIMEOUT_MIN"'
+    $exitCode = $LASTEXITCODE
+  }
+} catch {
+  $failure = $_.Exception.Message
+  throw
+} finally {
+  if ($outDir) {
+    $end = Get-Date
+    $memPeak = Get-ContainerMemoryPeak $container
+    $after = Get-GitSnapshot $resolved
+    $extra = @()
+    if ($TeamSpec) {
+      $extra += @("## Team", "- spec: ``$specInContainer``", "- logs: ``/out/team`` (events.log, messages.jsonl, session.json)",
+                  "- run-team exit: $exitCode (0 = all approved/released, 2 = STOP file, 3 = time limit, 69 = broker not reachable, -1 = not run)")
+    } else {
+      $extra += @("## Interactive shell", "- the run was an interactive shell; exit code is the shell's (-1 = not started)")
+    }
+    if ($failure) { $extra += @("", "**Aborted:** $failure") }
+    Write-RunRecord -OutDir $outDir -RunId $RunId -Profile "multiagents (profile 2)" -Cli $(if ($TeamSpec) { "team" } else { "shell" }) `
+      -Workspace $resolved -DataMounts $dataMounts -Before $before -After $after -Start $start -End $end `
+      -MemPeak $memPeak -MemLimit $memEffective -ExitCode $exitCode -Extra $extra
+    Write-Host "RUN.md: $(Join-Path $outDir 'RUN.md') (exit $exitCode). The sandbox keeps running until -Down." -ForegroundColor Green
+  }
 }
-
-$upArgs = $composeArgs + @("up", "-d")
-if ($Rebuild) { $upArgs += "--build" }
-
-Write-Host "Starting multiagents sandbox for $resolved ..." -ForegroundColor Cyan
-& docker @upArgs
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-Write-Host "Dashboard: http://127.0.0.1:$WebPort/?token=$dashToken" -ForegroundColor Green
-Write-Host "Opening shell inside /workspace (type 'exit' to leave; sandbox keeps running until -Down)..." -ForegroundColor Gray
-& docker @($composeArgs + @("exec", "-e", "MULTIAGENTS_DASHBOARD_TOKEN=", "sandbox", "bash"))
+exit $exitCode

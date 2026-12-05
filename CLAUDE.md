@@ -22,6 +22,7 @@ Peer discovery and messaging MCP channel for Claude Code instances.
 - `shared/types.ts` — Shared TypeScript types for broker API.
 - `shared/summarize.ts` — Git-based summary of what an agent is working on (no API calls).
 - `cli.ts` — CLI utility for inspecting broker state.
+- `docker/` — Two layers. `docker/base/` (profile 1: `sandbox-base:local`, CLIs only, build context is that folder so it never contains multiagents code; `run.ps1` runs one CLI non-interactively with `/data` read-only and a new per-run `/out`, then writes `RUN.md`). `docker/` (profile 2: `FROM sandbox-base:local` + this repo; compose `extends` the base service; `sandbox.ps1 -TeamSpec` runs `docker/run-team.ts` inside the container). Both share `docker/base/sandbox-lib.ps1` and the fixed-name login volumes `docker_*_auth`.
 
 ## Running
 
