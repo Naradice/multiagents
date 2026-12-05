@@ -64,6 +64,8 @@ export interface CodexSpawnOptions {
   command?: string[];
   /** Handshake timeout. */
   timeoutMs?: number;
+  /** How long reply()/startSession() wait for a turn to complete (default 10 min). */
+  turnTimeoutMs?: number;
 }
 
 type TokenUsageBreakdown = {
@@ -99,6 +101,26 @@ function defaultCommand(): string[] {
   const override = process.env.MULTIAGENTS_CODEX_COMMAND?.trim();
   if (override) return override.split(/\s+/);
   return ["codex", "app-server"];
+}
+
+/**
+ * The driver stopped waiting for a turn that the server still runs. The input
+ * that started it reached the model; the driver keeps the turn as active, so
+ * later messages are steered into it instead of starting a new one.
+ */
+export class CodexTurnTimeoutError extends Error {
+  constructor(readonly turnId: string, readonly timeoutMs: number) {
+    super(`Turn ${turnId} timed out after ${timeoutMs}ms`);
+    this.name = "CodexTurnTimeoutError";
+  }
+}
+
+/** The server finished a turn with status "failed" (model, quota or transport error). */
+export class CodexTurnFailedError extends Error {
+  constructor(readonly turnId: string, readonly reason: string) {
+    super(`Turn ${turnId} failed: ${reason}`);
+    this.name = "CodexTurnFailedError";
+  }
 }
 
 /**
@@ -140,6 +162,9 @@ export class CodexDriver {
    *  (the server may stream them in the same chunk as the turn/start response). */
   private _earlyContent = new Map<string, string[]>();
   private _earlyCompletion = new Map<string, Record<string, unknown>>();
+  /** Turns the driver stopped waiting for (timed out) while the server may still run them. */
+  private _abandonedTurns = new Set<string>();
+  private turnTimeoutMs = 10 * 60_000;
 
   // Turn completion tracking: when a turn is in flight, we collect content
   // from streaming notifications and resolve when turn/completed fires.
@@ -168,6 +193,20 @@ export class CodexDriver {
   get activeFlags(): string[] { return this._activeFlags; }
   /** Items started but not completed (a running command counts as 1). */
   get activeItems(): number { return this._activeItems; }
+
+  /**
+   * Forget the active turn if the driver had already stopped waiting for it
+   * (timed out) — used when the server no longer accepts input for it, so the
+   * next delivery starts a new turn. Returns whether a turn was dropped.
+   */
+  dropStaleTurn(): boolean {
+    const turnId = this._activeTurnId;
+    if (!turnId || !this._abandonedTurns.has(turnId)) return false;
+    this._abandonedTurns.delete(turnId);
+    this._activeTurnId = null;
+    this._activeItems = 0;
+    return true;
+  }
 
   private constructor(proc: PipedSubprocess) {
     this.proc = proc;
@@ -224,6 +263,7 @@ export class CodexDriver {
     });
 
     const driver = new CodexDriver(proc);
+    if (opts.turnTimeoutMs && opts.turnTimeoutMs > 0) driver.turnTimeoutMs = opts.turnTimeoutMs;
     driver.readStderr();
 
     const initResult = await driver.sendRequest("initialize", {
@@ -371,7 +411,7 @@ export class CodexDriver {
   private async startTurnAndWait(
     threadId: string,
     params: Record<string, unknown>,
-    timeoutMs = 10 * 60_000,
+    timeoutMs = this.turnTimeoutMs,
   ): Promise<CodexTurnResult> {
     const turnMeta = await this.sendRequest("turn/start", params, 30_000) as {
       turn?: { id: string; status: string };
@@ -388,8 +428,11 @@ export class CodexDriver {
     return new Promise<CodexTurnResult>((resolve, reject) => {
       const timer = setTimeout(() => {
         this._turnResolvers.delete(turnId);
-        this._activeTurnId = null;
-        reject(new Error(`Turn ${turnId} timed out after ${timeoutMs}ms`));
+        // The server still runs the turn (a long wait loop, a long command):
+        // keep it as active so later input is steered into it rather than
+        // handed to turn/start again. turn/completed clears it.
+        this._abandonedTurns.add(turnId);
+        reject(new CodexTurnTimeoutError(turnId, timeoutMs));
       }, timeoutMs);
 
       this._turnResolvers.set(turnId, {
@@ -420,7 +463,7 @@ export class CodexDriver {
     this._turnResolvers.delete(turnId);
 
     if (turn?.status === "failed") {
-      resolver.reject(new Error(`Turn ${turnId} failed: ${turn.error?.message ?? "unknown error"}`));
+      resolver.reject(new CodexTurnFailedError(turnId, turn.error?.message ?? "unknown error"));
       return;
     }
     const last = this._turnUsage.get(turnId);
@@ -597,6 +640,7 @@ export class CodexDriver {
         const turn = params.turn as { id?: string; status?: string; error?: { message?: string } } | undefined;
         const completedTurnId = turn?.id ?? turnId;
         if (!completedTurnId) return;
+        if (this._abandonedTurns.delete(completedTurnId)) return;
 
         if (!this._turnResolvers.has(completedTurnId)) {
           this._earlyCompletion.set(completedTurnId, params);

@@ -52,7 +52,10 @@ async function runTurn(threadId: string, turnId: string, text: string): Promise<
     log({ serverRequest: method, response });
   };
 
-  if (text.includes("SCENARIO:fail")) {
+  if (text.includes("SCENARIO:limit")) {
+    status = "failed";
+    error = { message: "Error running remote compact task: You’ve hit your usage limit. Upgrade to Plus to continue using Codex, or try again at Dec 29th, 2099 2:26 AM." };
+  } else if (text.includes("SCENARIO:fail")) {
     status = "failed";
     error = { message: "boom: simulated model error" };
   } else if (text.includes("SCENARIO:permissions")) {

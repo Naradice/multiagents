@@ -226,7 +226,7 @@ export class BrokerClient {
     return this.post("/lifecycle/submit-feedback", req);
   }
 
-  approve(req: ApproveRequest): Promise<{ ok: boolean; task_state: string }> {
+  approve(req: ApproveRequest): Promise<{ ok: boolean; task_state: string; approver_task_state?: string }> {
     return this.post("/lifecycle/approve", req);
   }
 

@@ -2,6 +2,7 @@
 // multiagents — Shared Utilities
 // ============================================================================
 
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentType } from "./types.ts";
@@ -98,6 +99,43 @@ export async function getGitRoot(cwd: string): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * The nearest directory at or above `dir` that holds a `.git` entry (a
+ * repository or a worktree's `.git` file), found without running git — git
+ * itself refuses a repository it does not trust ("dubious ownership" without
+ * safe.directory), which must not be mistaken for "no repository".
+ */
+export function findExistingGitRoot(dir: string): string | null {
+  let current = path.resolve(dir);
+  for (;;) {
+    if (fs.existsSync(path.join(current, ".git"))) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+/**
+ * The project's git root, initialising a repository only where none exists.
+ * An existing repository git cannot read (e.g. safe.directory unset in a
+ * container) is reported as is, never re-initialised (`git init` would
+ * rewrite settings such as core.filemode).
+ */
+export async function ensureGitRoot(projectDir: string, logPrefix = "git"): Promise<string | null> {
+  const gitRoot = await getGitRoot(projectDir);
+  if (gitRoot) return gitRoot;
+  const existing = findExistingGitRoot(projectDir);
+  if (existing) {
+    log(logPrefix, `${existing} has a .git that git did not accept (safe.directory?) — using it without git init`);
+    return existing;
+  }
+  try {
+    const initProc = Bun.spawnSync(["git", "init"], { cwd: projectDir });
+    if (initProc.exitCode === 0) return projectDir;
+  } catch { /* git not installed — sessions still work without it */ }
+  return null;
 }
 
 /** Get parent process TTY */
