@@ -80,6 +80,34 @@ datasets:
 - `-TeamSpec` は `create_team` と同じ形の JSON（`project_dir`、`agents`、`plan` など）。`-ProjectDir` の中に置きます。コンテナの中で `docker/run-team.ts` が TeamRunner を動かし、ログを `/out/team/` に書きます（ホストの `multiagents-orch` はホストの Broker につながるため使いません）。
 - `-TeamSpec` なしなら、これまでどおり対話のシェルが開きます。
 
+## 収集のコンテナ（`docker/collect/collect.ps1`、データの取り決め S7 の 3-1）
+
+足りないデータを、**方針に載った取得元からだけ** `_staging` に取ってくるコンテナです。LLM の CLI も git も鍵も入れません。ホストの担当が起動します（実験のチームは `DATA_REQUEST.md` を書くだけ）。
+
+```powershell
+.\docker\collect\collect.ps1 -Source <取得元の名前> -Version <版> `
+    -DatasetsRoot D:\Data\<研究>\datasets -PolicyRepo <研究のリポジトリの URL> -PolicyFile <方針のパス> `
+    -OutRoot D:\Data\<研究>uns -RunName <短い名前>
+```
+
+- 方針（`main` のもの。読み方は `run.ps1` と同じ一時的な bare clone）の `sources:` に載った取得元だけを動かします。**取得のスクリプトも同じ commit から取り出す**ので、merge されたスクリプトだけが動きます。
+  ```yaml
+  sources:
+    - name: ecb_eurofxref
+      dataset: ecb_eurofxref          # この取得元が書いてよいデータセット
+      script: finance/collectors/ecb_eurofxref.py
+      url_prefix: 'https://www.ecb.europa.eu/stats/eurofxref/'   # 複数は空白で区切る
+      max_bytes: 20000000
+      license: '...'
+      terms: '<利用の条件の URL>'
+  ```
+- コンテナ（`sandbox-collect:local`、`python:3.12-alpine` に標準ライブラリだけ）：ルートは読み取り専用、`cap_drop ALL`、`no-new-privileges`、非 root、メモリ（既定 512m）・CPU・PID の上限。ホストから見えるのは、取り出したスクリプト（`/collector`、読み取り専用）と、新しく作った `<名前>\_staging\<版>`（`/staging`、**書けるのはここだけ**）。ホストの環境変数は渡しません（`COLLECT_*` の秘密でない値だけ）。
+- スクリプトは `collectlib.fetch(url)`（方針の `url_prefix` の外、https 以外、`max_bytes` 超えは止める。読んだ URL とハッシュを記録）と `collectlib.output(名前)`（英小文字・数字・`.-_` だけ、上書きしない）を使います。宛先の強制（proxy）はまだ無く、これは記録と事故よけです（計画 §4.2、B）。
+- 終わるとコンテナが `SOURCE.md` と `MANIFEST.sha256` / `MANIFEST.tsv`（保全の道具と同じ形・同じ並び）を書き、ホストが全ファイルを確かめて、`<OutRoot>\<実行 ID>\COLLECT.md`（image の ID と大きさ、cgroup のメモリの最大、読んだ URL、書けた場所の確かめ）を書きます。
+- `<版>` か `_staging\<版>` が既にある、方針に無い取得元、版の名前が違う、ほかのサンドボックスが動いている、のどれでも、何も作らずに止まります。失敗したときは `_staging` を消さずに残します（消すのは人）。
+- 公開と登録は Study Manager の保全の道具で行います：`preserve.py publish <_staging\版>` → `register <版> --study … --requirement …` → `catalog <版> --study … --origin collected`。
+- 確かめ：`python -I docker/collect/test_collect.py`（`bun test` からも実行）。
+
 ## 隔離される内容
 - コンテナから見えるホストファイルは **`-ProjectDir` で指定した 1 プロジェクトのみ**（`/workspace`）。`C:\Users` や他の `C:\AIWS` フォルダは物理的に不可視。
 - 非 root ユーザー（`agent`）・`cap_drop: [ALL]`・`no-new-privileges: true`・メモリ/CPU/PID 上限付きで起動。

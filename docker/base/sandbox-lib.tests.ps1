@@ -164,8 +164,10 @@ try {
     $v2Sha = New-ClosedVersion $v2 @{ "a.csv" = "v2" }
     $rv = Join-Path $dsRoot "v1-confirmatory"
     $rvSha = New-ClosedVersion $rv @{ "h.csv" = "holdout" }
-    $policyText = "datasets:`n  - name: tiny`n    version: v1`n    path: '$v1'`n    manifest_sha256: $v1Sha`n  - name: tiny`n    path: '$rv'`n    manifest_sha256: $rvSha`n    restricted: true`n"
+    $policyText = "sources:`n  - name: src1`n    dataset: tiny`n    script: collectors/c.py`n    url_prefix: 'https://example.org/a/ https://example.org/b/'`n    max_bytes: 1000`ndatasets:`n  - name: tiny`n    version: v1`n    path: '$v1'`n    manifest_sha256: $v1Sha`n  - name: tiny`n    path: '$rv'`n    manifest_sha256: $rvSha`n    restricted: true`n"
     [System.IO.File]::WriteAllText((Join-Path $repo "policy\data.yaml"), $policyText)
+    New-Item -ItemType Directory -Path (Join-Path $repo "collectors") -Force | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $repo "collectors\c.py"), "print('main')`nprint('lf')`n")
     & git -C $repo init -q -b main 2>$null
     & git -C $repo -c core.autocrlf=false -c user.name=t -c user.email=t@localhost add -A
     & git -C $repo -c core.autocrlf=false -c user.name=t -c user.email=t@localhost commit -q -m policy
@@ -173,6 +175,7 @@ try {
     # A work branch that adds v2 is not signed: only main counts.
     & git -C $repo checkout -q -b work
     [System.IO.File]::WriteAllText((Join-Path $repo "policy\data.yaml"), $policyText + "  - name: tiny`n    path: '$v2'`n    manifest_sha256: $v2Sha`n")
+    [System.IO.File]::WriteAllText((Join-Path $repo "collectors\c.py"), "print('work')`n")
     & git -C $repo -c core.autocrlf=false -c user.name=t -c user.email=t@localhost commit -q -am "add v2"
     & git -C $repo checkout -q main
 
@@ -183,6 +186,18 @@ try {
       Assert-Throws { Get-DataPolicy -Repo $repo -Branch "nope" } "Could not read branch"
       Assert-Throws { Get-DataPolicy -Repo "" } "-PolicyRepo is required"
       Assert-Throws { Get-DataPolicy -Repo $repo -ForbiddenRoots @($tmp) } "overlaps"
+    }
+    Check "policy: sources read; the script is exported from main as committed (LF kept)" {
+      $p = Get-DataPolicy -Repo $repo
+      Assert-True ($p.Sources.Count -eq 1 -and $p.Sources[0].name -eq "src1" -and $p.Sources[0].url_prefix -eq 'https://example.org/a/ https://example.org/b/') "sources"
+      $ex = Join-Path $tmp "export"
+      New-Item -ItemType Directory -Path $ex | Out-Null
+      $p2 = Get-DataPolicy -Repo $repo -ExportFiles @("collectors/c.py") -ExportDir $ex
+      $bytes = [System.IO.File]::ReadAllText((Join-Path $ex "collectors\c.py"))
+      Assert-True ($p2.Commit -eq $head -and $bytes -eq "print('main')`nprint('lf')`n") "exported '$bytes'"
+      Assert-Throws { Get-DataPolicy -Repo $repo -ExportFiles @("collectors/none.py") -ExportDir $ex } "has no 'collectors/none.py'"
+      Assert-Throws { Get-DataPolicy -Repo $repo -ExportFiles @("../x.py") -ExportDir $ex } "unsafe path"
+      Assert-True ((ConvertFrom-PolicyList "datasets: []`n" "sources" -Optional).Count -eq 0) "optional sources"
     }
     Check "inputs: in-policy version passes; record has version, hash and policy commit" {
       $p = Get-DataPolicy -Repo $repo

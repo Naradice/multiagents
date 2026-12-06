@@ -187,20 +187,24 @@ function Test-DatasetManifest([string]$Dir, [string]$ExpectedSha256, [string]$Mo
   return [pscustomobject]@{ Mode = $Mode; Files = $entries.Count; Bytes = $bytes; Seconds = $watch.Elapsed.TotalSeconds }
 }
 
-# Strict reader for the `datasets:` list of policy/data.yaml (block list of `key: scalar` maps).
+# Strict reader for one top-level list of policy/data.yaml (block list of `key: scalar` maps):
+# `datasets:` (what the launchers may mount) or `sources:` (what the collection container may fetch).
 # Anything else inside that list stops the run rather than being guessed at; other top-level keys
-# (sources, collection_limits, ...) are skipped here (they belong to the collection step).
-function ConvertFrom-PolicyDatasets([string]$Text) {
+# are skipped. -Optional returns an empty list when the key is absent.
+function ConvertFrom-PolicyList([string]$Text, [string]$Key, [switch]$Optional) {
   $lines = @($Text -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
   $start = -1
   for ($i = 0; $i -lt $lines.Count; $i++) {
-    if ($lines[$i] -match '^datasets:\s*(\[\s*\])?\s*(#.*)?$') {
-      if ($start -ge 0) { throw "Policy: 'datasets:' appears twice." }
+    if ($lines[$i] -match ('^' + [regex]::Escape($Key) + ':\s*(\[\s*\])?\s*(#.*)?$')) {
+      if ($start -ge 0) { throw "Policy: '${Key}:' appears twice." }
       $start = $i
       if ($Matches[1]) { return , @() }
     }
   }
-  if ($start -lt 0) { throw "Policy has no 'datasets:' list." }
+  if ($start -lt 0) {
+    if ($Optional) { return , @() }
+    throw "Policy has no '${Key}:' list."
+  }
 
   $items = @(); $cur = $null; $dashIndent = -1
   for ($i = $start + 1; $i -lt $lines.Count; $i++) {
@@ -212,25 +216,27 @@ function ConvertFrom-PolicyDatasets([string]$Text) {
       $dashIndent = $Matches[1].Length
       if ($cur) { $items += [pscustomobject]$cur }
       $cur = [ordered]@{}
-      $key = $Matches[2]; $raw = $Matches[3]
+      $k = $Matches[2]; $raw = $Matches[3]
     } elseif ($cur -and $l -match '^(\s+)([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$' -and $Matches[1].Length -gt $dashIndent) {
-      $key = $Matches[2]; $raw = $Matches[3]
+      $k = $Matches[2]; $raw = $Matches[3]
     } else {
-      throw "Policy line $($i + 1) is not supported in 'datasets:': '$l'."
+      throw "Policy line $($i + 1) is not supported in '${Key}:': '$l'."
     }
-    if ($cur.Contains($key)) { throw "Policy line $($i + 1): '$key' given twice in one entry." }
-    $cur[$key] = ConvertFrom-PolicyScalar $raw ($i + 1)
+    if ($cur.Contains($k)) { throw "Policy line $($i + 1): '$k' given twice in one entry." }
+    $cur[$k] = ConvertFrom-PolicyScalar $raw ($i + 1) $Key
   }
   if ($cur) { $items += [pscustomobject]$cur }
   return , $items
 }
 
-function ConvertFrom-PolicyScalar([string]$Raw, [int]$LineNo) {
+function ConvertFrom-PolicyDatasets([string]$Text) { return , (ConvertFrom-PolicyList $Text "datasets") }
+
+function ConvertFrom-PolicyScalar([string]$Raw, [int]$LineNo, [string]$Key = "datasets") {
   $r = $Raw.Trim()
   if ($r -match "^'((?:[^']|'')*)'\s*(#.*)?$") { return $Matches[1] -replace "''", "'" }
   if ($r -match '^"([^"\\]*)"\s*(#.*)?$') { return $Matches[1] }
   if ($r.StartsWith('"')) { throw "Policy line ${LineNo}: use single quotes or no quotes for values with backslashes." }
-  if ($r -match '^[\[\{|>&*!]') { throw "Policy line ${LineNo}: only plain or quoted scalars are supported in 'datasets:'." }
+  if ($r -match '^[\[\{|>&*!]') { throw "Policy line ${LineNo}: only plain or quoted scalars are supported in '${Key}:'." }
   return ($r -replace '\s+#.*$', '').Trim()
 }
 
@@ -245,7 +251,10 @@ function Get-DataPolicy {
     [string]$Repo,
     [string]$Branch = "main",
     [string]$File = "policy/data.yaml",
-    [string[]]$ForbiddenRoots = @()
+    [string[]]$ForbiddenRoots = @(),
+    # Files to copy out of the same signed commit (e.g. a collection script), into -ExportDir.
+    [string[]]$ExportFiles = @(),
+    [string]$ExportDir
   )
   if (-not $Repo) { throw "-PolicyRepo is required when data is declared (the research repo whose $Branch holds $File)." }
   $isUrl = $Repo -match '^[a-z][a-z0-9+.-]*://' -or $Repo -match '^[^\\/:]+@[^:]+:'
@@ -269,6 +278,17 @@ function Get-DataPolicy {
     [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
     $text = (& git --git-dir $tmp show "HEAD:$File" 2>$null) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw "Policy repo '$(Hide-UrlCredential $Repo)' has no '$File' on '$Branch' ($commit). Nothing is declarable until it is merged." }
+    foreach ($rel in @($ExportFiles | Where-Object { $_ })) {
+      if ($rel -match '(^|/)\.\.(/|$)' -or $rel.StartsWith('/') -or $rel -match '\\|^[A-Za-z]:') {
+        throw "Policy repo: unsafe path '$rel'."
+      }
+      if (-not $ExportDir) { throw "-ExportDir is required with -ExportFiles." }
+      $null = & git --git-dir $tmp cat-file -e "HEAD:$rel" 2>$null
+      if ($LASTEXITCODE -ne 0) { throw "Policy repo '$(Hide-UrlCredential $Repo)' has no '$rel' on '$Branch' ($commit). It counts once merged." }
+      # The bytes as committed: checkout into the export folder, no line-ending conversion.
+      $out = & git -c core.autocrlf=false -c core.eol=lf --git-dir $tmp --work-tree $ExportDir checkout HEAD -- $rel 2>&1
+      if ($LASTEXITCODE -ne 0) { throw "Could not export '$rel' from the policy repo: $($out -join ' ')" }
+    }
   } finally {
     [Console]::OutputEncoding = $oldEnc
     $env:GIT_TERMINAL_PROMPT = $oldPrompt
@@ -277,6 +297,7 @@ function Get-DataPolicy {
   return [pscustomobject]@{
     Repo = Hide-UrlCredential $Repo; Branch = $Branch; File = $File; Commit = "$commit".Trim()
     Datasets = ConvertFrom-PolicyDatasets $text
+    Sources = ConvertFrom-PolicyList $text "sources" -Optional
   }
 }
 
