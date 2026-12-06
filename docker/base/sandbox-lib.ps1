@@ -400,6 +400,49 @@ function New-RunOutDir([string]$OutRoot, [string]$RunId, [string]$Workspace, [ob
   return $outDir
 }
 
+# Parses -PrevRun entries "name=<run folder>" into [pscustomobject]@{Name; Path}. Each earlier run's
+# output folder is mounted read-only at /in/<name>, so a later step (e.g. a review team after an
+# LLM-free compute run) reads what the earlier one wrote but can never change it. Only a finished
+# run folder (it has RUN.md) without junctions or symbolic links is accepted.
+function ConvertTo-PrevRunMounts([string[]]$PrevRun) {
+  $mounts = @()
+  $seen = @{}
+  foreach ($entry in @($PrevRun | Where-Object { $_ })) {
+    $parts = $entry -split '=', 2
+    if ($parts.Count -ne 2 -or -not $parts[0] -or -not $parts[1]) {
+      throw "Invalid -PrevRun entry '$entry'. Use name=<run folder> (e.g. compute=D:\Data\ds\runs\20261207-1000_ds-compute)."
+    }
+    $name = $parts[0].Trim()
+    if ($name -cnotmatch '^[a-z0-9][a-z0-9_-]*$') {
+      throw "Invalid -PrevRun name '$name'. Use lowercase letters, digits, '-' and '_'."
+    }
+    if ($seen.ContainsKey($name)) { throw "-PrevRun name '$name' is given twice." }
+    $seen[$name] = $true
+    $path = Resolve-MountDir $parts[1].Trim() "-PrevRun '$name'"
+    if (-not (Test-Path -LiteralPath (Join-Path $path "RUN.md") -PathType Leaf)) {
+      throw "Refusing -PrevRun '$name': '$path' has no RUN.md (not a finished run folder)."
+    }
+    Assert-NoReparsePoint $path
+    $mounts += [pscustomobject]@{ Name = $name; Path = $path }
+  }
+  return , $mounts
+}
+
+# A previous run must not overlap the workspace, a dataset or the new output folder.
+function Assert-PrevRunPlacement([object[]]$PrevRuns = @(), [string]$Workspace, [object[]]$DataMounts = @(), [string]$OutDir) {
+  foreach ($p in @($PrevRuns)) {
+    $others = @()
+    if ($Workspace) { $others += [pscustomobject]@{ What = "the workspace"; Path = $Workspace } }
+    foreach ($m in @($DataMounts)) { $others += [pscustomobject]@{ What = "dataset '$($m.Name)'"; Path = $m.Path } }
+    if ($OutDir) { $others += [pscustomobject]@{ What = "the new output folder"; Path = $OutDir } }
+    foreach ($o in $others) {
+      if ((Test-PathInside $p.Path $o.Path) -or (Test-PathInside $o.Path $p.Path)) {
+        throw "Refusing -PrevRun '$($p.Name)' ($($p.Path)): it overlaps $($o.What) ($($o.Path))."
+      }
+    }
+  }
+}
+
 function ConvertTo-YamlString([string]$s) { return "'" + ($s -replace "'", "''") + "'" }
 
 # Writes a compose override that adds /data/<name> (read-only) and /out to the given service,
@@ -410,7 +453,8 @@ function New-MountOverride {
     [string]$Path,
     [object[]]$DataMounts = @(),
     [string]$OutDir,
-    [string]$Gpu = "none"
+    [string]$Gpu = "none",
+    [object[]]$PrevRuns = @()
   )
   $lines = @("services:", "  ${Service}:")
   $vol = @()
@@ -418,6 +462,12 @@ function New-MountOverride {
     $vol += "      - type: bind"
     $vol += "        source: $(ConvertTo-YamlString $m.Path)"
     $vol += "        target: /data/$($m.Name)"
+    $vol += "        read_only: true"
+  }
+  foreach ($p in @($PrevRuns)) {
+    $vol += "      - type: bind"
+    $vol += "        source: $(ConvertTo-YamlString $p.Path)"
+    $vol += "        target: /in/$($p.Name)"
     $vol += "        read_only: true"
   }
   if ($OutDir) {
@@ -535,7 +585,8 @@ function Write-RunRecord {
     [string[]]$Extra = @(),
     [object[]]$Inputs = @(),
     [pscustomobject]$Policy,
-    [string]$ImageId
+    [string]$ImageId,
+    [object[]]$PrevRuns = @()
   )
   $commits = @()
   if ($Before.IsRepo -and $Before.Head -and $After.Head -and $Before.Head -ne $After.Head) {
@@ -570,6 +621,8 @@ function Write-RunRecord {
   $md += "- image: $imageText"
   if ($Policy) {
     $md += "- data policy: ``$($Policy.File)`` at ``$($Policy.Branch)`` commit ``$($Policy.Commit)`` of ``$($Policy.Repo)``"
+  } elseif (@($DataMounts).Count -gt 0) {
+    $md += "- data policy: **(not read: data was mounted without the policy check)**"
   } else {
     $md += "- data policy: (not read: no data declared)"
   }
@@ -596,6 +649,13 @@ function Write-RunRecord {
     $md += '```json'
     $md += (ConvertTo-Json -InputObject @($Inputs) -Depth 4)
     $md += '```'
+  }
+  if (@($PrevRuns).Count -gt 0) {
+    $md += ""
+    $md += "## Previous runs (read-only)"
+    foreach ($p in @($PrevRuns)) {
+      $md += "- ``/in/$($p.Name)`` <- ``$($p.Path)`` (RUN.md sha256 ``$(Get-FileSha256 (Join-Path $p.Path 'RUN.md'))``)"
+    }
   }
   $md += ""
   $md += "## Commits made in this run"
