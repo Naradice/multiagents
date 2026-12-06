@@ -481,11 +481,11 @@ function New-MountOverride {
   if ($gpuSpec -and $gpuSpec.ToLower() -ne "none") {
     $env = @('      CUDA_DEVICE_ORDER: "PCI_BUS_ID"')
     if ($gpuSpec.ToLower() -eq "all") {
-      $deviceLine = "            count: all"
+      $deviceLine = "              count: all"
     } else {
       $ids = @($gpuSpec.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ })
       if ($ids.Count -eq 0) { throw "Invalid -Gpu value '$Gpu'. Use 'none', 'all', or a list such as '0', '1', '0,1'." }
-      $deviceLine = "            device_ids: [" + (($ids | ForEach-Object { "'$_'" }) -join ", ") + "]"
+      $deviceLine = "              device_ids: [" + (($ids | ForEach-Object { "'$_'" }) -join ", ") + "]"
       # On Windows Docker Desktop (WSL2 /dev/dxg), nvidia-smi lists all host GPUs;
       # CUDA_VISIBLE_DEVICES ensures CUDA/PyTorch workloads only see the chosen GPU(s).
       $env += "      CUDA_VISIBLE_DEVICES: `"$($ids -join ',')`""
