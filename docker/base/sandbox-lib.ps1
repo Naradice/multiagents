@@ -55,15 +55,17 @@ function Resolve-MountDir([string]$Path, [string]$What, [switch]$AllowBroad) {
   return $full
 }
 
-# Parses -Data entries "name=path" into ordered [pscustomobject]@{Name; Path}.
-# Only declared datasets are mounted, each read-only at /data/<name>.
+# Parses -Data entries "name=path[@<manifest sha256>]" into ordered
+# [pscustomobject]@{Name; Path; ExpectedSha256}. Only declared datasets are mounted, each
+# read-only at /data/<name>. The @<64 hex> suffix is the declared hash of the version's
+# MANIFEST.sha256 (executor.data[].manifest_sha256); Assert-DataInputs checks it before mounting.
 function ConvertTo-DataMounts([string[]]$Data) {
   $mounts = @()
   $seen = @{}
   foreach ($entry in @($Data | Where-Object { $_ })) {
     $parts = $entry -split '=', 2
     if ($parts.Count -ne 2 -or -not $parts[0] -or -not $parts[1]) {
-      throw "Invalid -Data entry '$entry'. Use name=path (e.g. mnist=D:\Data\ds\datasets\mnist\v1)."
+      throw "Invalid -Data entry '$entry'. Use name=path[@sha256] (e.g. mnist=D:\Data\ds\datasets\mnist\v1@<64 hex>)."
     }
     $name = $parts[0].Trim()
     if ($name -cnotmatch '^[a-z0-9][a-z0-9_-]*$') {
@@ -71,10 +73,271 @@ function ConvertTo-DataMounts([string[]]$Data) {
     }
     if ($seen.ContainsKey($name)) { throw "Dataset name '$name' is declared twice." }
     $seen[$name] = $true
-    $path = Resolve-MountDir $parts[1].Trim() "dataset '$name'"
-    $mounts += [pscustomobject]@{ Name = $name; Path = $path }
+    $rawPath = $parts[1].Trim()
+    $expected = $null
+    if ($rawPath -match '^(.*)@([0-9A-Fa-f]{64})$') {
+      $rawPath = $Matches[1].Trim()
+      $expected = $Matches[2].ToLowerInvariant()
+    } elseif ($rawPath -match '@[0-9A-Fa-f]*$' -and -not (Test-Path -LiteralPath $rawPath)) {
+      throw "Invalid hash in -Data entry '$entry'. The manifest hash is 64 hex digits after '@'."
+    }
+    $path = Resolve-MountDir $rawPath "dataset '$name'"
+    $mounts += [pscustomobject]@{ Name = $name; Path = $path; ExpectedSha256 = $expected }
   }
   return , $mounts
+}
+
+# ── Declared inputs: policy and manifest checks before mounting (data rules S7 §4.1) ──
+# Every declared version is checked on every run, whatever its size (human decision 2026-12-06:
+# "every file, every run, for now"). The check mode is a parameter so a size threshold with a lighter check can
+# be added later; today only "full" exists.
+$script:ManifestName = "MANIFEST.sha256"
+$script:ManifestOwnFiles = @("MANIFEST.sha256", "MANIFEST.tsv")   # never listed in the manifest
+$script:DataCheckModes = @("full")
+
+# Version folder <...>\<dataset>\<version>. Work in progress lives in <dataset>\_staging\<version>
+# and is never mountable, whatever the policy says.
+function Get-DatasetIdentity([string]$Path) {
+  $full = Get-NormalizedPath $Path
+  $parts = @($full -split '[\\/]' | Where-Object { $_ })
+  if (@($parts | Where-Object { $_ -ieq "_staging" }).Count -gt 0) {
+    throw "Refusing '$full': it is under _staging (work in progress). Publish the version first, then declare it."
+  }
+  $version = $parts[-1]
+  if ($version -cnotmatch '^[a-z0-9][a-z0-9_-]*$') {
+    throw "Refusing '$full': '$version' is not a version folder name (lowercase letters, digits, '-', '_')."
+  }
+  $dataset = if ($parts.Count -ge 2) { $parts[-2] } else { "" }
+  return [pscustomobject]@{ Dataset = $dataset; Version = $version }
+}
+
+# A junction or symlink could point the mount (or a file in it) somewhere the checks never read.
+function Assert-NoReparsePoint([string]$Dir) {
+  $p = Get-NormalizedPath $Dir
+  while ($p -and $p -notmatch '^[A-Za-z]:$') {
+    $item = Get-Item -LiteralPath $p -Force
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+      throw "Refusing '$Dir': '$p' is a junction or symbolic link. Declare the real folder."
+    }
+    $p = Split-Path -Parent $p
+  }
+  $links = @(Get-ChildItem -LiteralPath $Dir -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop)
+  if ($links.Count -gt 0) {
+    throw "Refusing '$Dir': it contains a junction or symbolic link ('$($links[0].FullName)')."
+  }
+}
+
+function Get-RelativePosixPath([string]$Root, [string]$Full) {
+  return [System.IO.Path]::GetRelativePath($Root, $Full).Replace('\', '/')
+}
+
+# Same text as ops/preservation/preserve.py writes: "<sha256>  <relative posix path>\n" per file.
+function ConvertFrom-ManifestText([string]$Text, [string]$Where) {
+  $entries = [ordered]@{}
+  foreach ($line in ($Text -split "`n")) {
+    $l = $line.TrimEnd("`r")
+    if (-not $l.Trim()) { continue }
+    if ($l -notmatch '^([0-9a-f]{64})  (.+)$') { throw "$Where is not a manifest line: '$l'." }
+    $rel = $Matches[2]
+    if ($rel -match '(^|/)\.\.(/|$)' -or $rel.StartsWith('/') -or $rel -match '\\|^[A-Za-z]:') {
+      throw "$Where lists an unsafe path '$rel'."
+    }
+    if ($entries.Contains($rel)) { throw "$Where lists '$rel' twice." }
+    $entries[$rel] = $Matches[1]
+  }
+  return $entries
+}
+
+# Checks one version folder against its MANIFEST.sha256: the manifest file's own sha256 must be
+# the declared one, and (mode full) every file must be listed with the right sha256 and no file
+# may be missing or extra. Throws on the first difference; returns what was checked.
+function Test-DatasetManifest([string]$Dir, [string]$ExpectedSha256, [string]$Mode = "full") {
+  if ($script:DataCheckModes -notcontains $Mode) { throw "Unknown data check mode '$Mode'." }
+  $manifestPath = Join-Path $Dir $script:ManifestName
+  if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+    throw "'$Dir' has no $($script:ManifestName): the version is not closed. Close it before declaring it."
+  }
+  $actual = Get-FileSha256 $manifestPath
+  if ($actual -ne $ExpectedSha256) {
+    throw "Manifest hash differs for '$Dir': declared $ExpectedSha256, found $actual. Nothing was mounted."
+  }
+  $text = [System.IO.File]::ReadAllText($manifestPath, [System.Text.UTF8Encoding]::new($false))
+  $entries = ConvertFrom-ManifestText $text "$manifestPath"
+
+  $watch = [System.Diagnostics.Stopwatch]::StartNew()
+  $files = @(Get-ChildItem -LiteralPath $Dir -Recurse -File -Force -ErrorAction Stop)
+  $onDisk = @{}
+  foreach ($f in $files) {
+    $rel = Get-RelativePosixPath $Dir $f.FullName
+    if ($script:ManifestOwnFiles -contains $rel) { continue }
+    $onDisk[$rel] = $f
+  }
+  $extra = @($onDisk.Keys | Where-Object { -not $entries.Contains($_) } | Sort-Object)
+  if ($extra.Count -gt 0) { throw "'$Dir' has files not in its manifest: $($extra[0..([Math]::Min(4, $extra.Count - 1))] -join ', ')." }
+  $bytes = [int64]0
+  foreach ($rel in $entries.Keys) {
+    if (-not $onDisk.ContainsKey($rel)) { throw "'$Dir' is missing '$rel' listed in its manifest." }
+    $sha = (Get-FileHash -LiteralPath $onDisk[$rel].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($sha -ne $entries[$rel]) {
+      throw "'$Dir': '$rel' differs from its manifest (expected $($entries[$rel]), found $sha). Nothing was mounted."
+    }
+    $bytes += $onDisk[$rel].Length
+  }
+  $watch.Stop()
+  return [pscustomobject]@{ Mode = $Mode; Files = $entries.Count; Bytes = $bytes; Seconds = $watch.Elapsed.TotalSeconds }
+}
+
+# Strict reader for the `datasets:` list of policy/data.yaml (block list of `key: scalar` maps).
+# Anything else inside that list stops the run rather than being guessed at; other top-level keys
+# (sources, collection_limits, ...) are skipped here (they belong to the collection step).
+function ConvertFrom-PolicyDatasets([string]$Text) {
+  $lines = @($Text -split "`n" | ForEach-Object { $_.TrimEnd("`r") })
+  $start = -1
+  for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -match '^datasets:\s*(\[\s*\])?\s*(#.*)?$') {
+      if ($start -ge 0) { throw "Policy: 'datasets:' appears twice." }
+      $start = $i
+      if ($Matches[1]) { return , @() }
+    }
+  }
+  if ($start -lt 0) { throw "Policy has no 'datasets:' list." }
+
+  $items = @(); $cur = $null; $dashIndent = -1
+  for ($i = $start + 1; $i -lt $lines.Count; $i++) {
+    $l = $lines[$i]
+    if ($l -match '^\s*(#.*)?$') { continue }
+    if ($l -match '^\S') { break }   # next top-level key
+    if ($l -match '^(\s*)-\s+([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$') {
+      if ($dashIndent -ge 0 -and $Matches[1].Length -ne $dashIndent) { throw "Policy line $($i + 1): unexpected indentation." }
+      $dashIndent = $Matches[1].Length
+      if ($cur) { $items += [pscustomobject]$cur }
+      $cur = [ordered]@{}
+      $key = $Matches[2]; $raw = $Matches[3]
+    } elseif ($cur -and $l -match '^(\s+)([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$' -and $Matches[1].Length -gt $dashIndent) {
+      $key = $Matches[2]; $raw = $Matches[3]
+    } else {
+      throw "Policy line $($i + 1) is not supported in 'datasets:': '$l'."
+    }
+    if ($cur.Contains($key)) { throw "Policy line $($i + 1): '$key' given twice in one entry." }
+    $cur[$key] = ConvertFrom-PolicyScalar $raw ($i + 1)
+  }
+  if ($cur) { $items += [pscustomobject]$cur }
+  return , $items
+}
+
+function ConvertFrom-PolicyScalar([string]$Raw, [int]$LineNo) {
+  $r = $Raw.Trim()
+  if ($r -match "^'((?:[^']|'')*)'\s*(#.*)?$") { return $Matches[1] -replace "''", "'" }
+  if ($r -match '^"([^"\\]*)"\s*(#.*)?$') { return $Matches[1] }
+  if ($r.StartsWith('"')) { throw "Policy line ${LineNo}: use single quotes or no quotes for values with backslashes." }
+  if ($r -match '^[\[\{|>&*!]') { throw "Policy line ${LineNo}: only plain or quoted scalars are supported in 'datasets:'." }
+  return ($r -replace '\s+#.*$', '').Trim()
+}
+
+# Drops user:password@ from a URL before it is written anywhere.
+function Hide-UrlCredential([string]$Url) { return ($Url -replace '^([a-z][a-z0-9+.-]*://)[^/@]+@', '$1') }
+
+# Reads the data policy as signed on the research repo's branch (default main): a throwaway bare
+# clone on the host, never the workspace clone, whose origin/main and .git/config the container
+# can rewrite. $Repo is the repo's URL (or a host-only path) from the launcher's arguments.
+function Get-DataPolicy {
+  param(
+    [string]$Repo,
+    [string]$Branch = "main",
+    [string]$File = "policy/data.yaml",
+    [string[]]$ForbiddenRoots = @()
+  )
+  if (-not $Repo) { throw "-PolicyRepo is required when data is declared (the research repo whose $Branch holds $File)." }
+  $isUrl = $Repo -match '^[a-z][a-z0-9+.-]*://' -or $Repo -match '^[^\\/:]+@[^:]+:'
+  if (-not $isUrl) {
+    $local = Get-NormalizedPath $Repo
+    foreach ($root in @($ForbiddenRoots | Where-Object { $_ })) {
+      if ((Test-PathInside $local $root) -or (Test-PathInside $root $local)) {
+        throw "Refusing -PolicyRepo '$local': it overlaps '$root', which the container can write or see. Use the repo's URL or a host-only clone."
+      }
+    }
+  }
+  $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("sandbox-policy-" + [guid]::NewGuid().ToString("N"))
+  $oldEnc = [Console]::OutputEncoding
+  $oldPrompt = $env:GIT_TERMINAL_PROMPT
+  $env:GIT_TERMINAL_PROMPT = "0"   # a missing credential fails instead of waiting for input
+  try {
+    $out = & git clone --quiet --bare --no-local --depth 1 --single-branch --branch $Branch -- $Repo $tmp 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Could not read branch '$Branch' of the policy repo '$(Hide-UrlCredential $Repo)': $($out -join ' ')" }
+    $commit = (& git --git-dir $tmp rev-parse HEAD 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $commit) { throw "Policy repo '$(Hide-UrlCredential $Repo)': no commit on '$Branch'." }
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $text = (& git --git-dir $tmp show "HEAD:$File" 2>$null) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw "Policy repo '$(Hide-UrlCredential $Repo)' has no '$File' on '$Branch' ($commit). Nothing is declarable until it is merged." }
+  } finally {
+    [Console]::OutputEncoding = $oldEnc
+    $env:GIT_TERMINAL_PROMPT = $oldPrompt
+    Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  }
+  return [pscustomobject]@{
+    Repo = Hide-UrlCredential $Repo; Branch = $Branch; File = $File; Commit = "$commit".Trim()
+    Datasets = ConvertFrom-PolicyDatasets $text
+  }
+}
+
+# The policy must list this exact version folder, with the same manifest hash, and not restricted.
+function Find-PolicyEntry([pscustomobject]$Policy, [pscustomobject]$Mount, [pscustomobject]$Identity) {
+  $where = "the policy ($($Policy.File) at $($Policy.Branch) $($Policy.Commit))"
+  $hits = @($Policy.Datasets | Where-Object {
+    $_.PSObject.Properties['path'] -and $_.path -and (Get-NormalizedPath $_.path) -ieq $Mount.Path })
+  if ($hits.Count -eq 0) {
+    throw "Refusing dataset '$($Mount.Name)': version '$($Mount.Path)' is not in $where. Propose it in the policy; it counts once merged."
+  }
+  if ($hits.Count -gt 1) { throw "Refusing dataset '$($Mount.Name)': '$($Mount.Path)' is listed twice in $where." }
+  $e = $hits[0]
+  $sha = if ($e.PSObject.Properties['manifest_sha256']) { "$($e.manifest_sha256)".ToLowerInvariant() } else { "" }
+  if ($sha -notmatch '^[0-9a-f]{64}$') {
+    throw "Refusing dataset '$($Mount.Name)': the entry for '$($Mount.Path)' in $where has no manifest_sha256."
+  }
+  if ($sha -ne $Mount.ExpectedSha256) {
+    throw "Refusing dataset '$($Mount.Name)': declared manifest hash $($Mount.ExpectedSha256) is not the one in $where ($sha)."
+  }
+  if ($e.PSObject.Properties['version'] -and $e.version -and $e.version -cne $Identity.Version) {
+    throw "Refusing dataset '$($Mount.Name)': $where says version '$($e.version)' for '$($Mount.Path)'."
+  }
+  if ($e.PSObject.Properties['restricted'] -and "$($e.restricted)" -match '^(?i:true|yes)$') {
+    throw "Refusing dataset '$($Mount.Name)': the version is restricted (holdout). Mounting it needs the holdout approval check, which this launcher does not have yet."
+  }
+  return $e
+}
+
+# Every check, in order, before anything is mounted. Returns one record per input (RUN.md and the
+# preservation ledger's `inputs`). Throws on the first refusal; nothing has been created by then.
+function Assert-DataInputs {
+  param(
+    [object[]]$DataMounts = @(),
+    [pscustomobject]$Policy,
+    [string]$Mode = "full"
+  )
+  $records = @()
+  foreach ($m in @($DataMounts)) {
+    if (-not $m.ExpectedSha256) {
+      throw "Dataset '$($m.Name)' has no declared manifest hash. Use -Data $($m.Name)=<path>@<sha256 of its MANIFEST.sha256>."
+    }
+    $id = Get-DatasetIdentity $m.Path
+    Assert-NoReparsePoint $m.Path
+    $entry = Find-PolicyEntry $Policy $m $id
+    Write-Host "Checking /data/$($m.Name) ($Mode sha256) ..." -ForegroundColor Cyan
+    $check = Test-DatasetManifest -Dir $m.Path -ExpectedSha256 $m.ExpectedSha256 -Mode $Mode
+    $records += [pscustomobject][ordered]@{
+      name            = $m.Name
+      dataset         = if ($entry.PSObject.Properties['name'] -and $entry.name) { "$($entry.name)" } else { $id.Dataset }
+      version         = $id.Version
+      path            = $m.Path
+      manifest_sha256 = $m.ExpectedSha256
+      check           = "$($check.Mode) sha256: $($check.Files) files, $($check.Bytes) bytes, $([Math]::Round($check.Seconds, 2)) s"
+      result          = "ok"
+      checked_at      = (Get-Date).ToString("yyyy-MM-ddTHH:mm:sszzz")
+      splits          = "all (folder)"
+      policy_commit   = $Policy.Commit
+    }
+  }
+  return , $records
 }
 
 # Run ID: <YYYYMMDD-HHMM>_<short-name>[_sm<id>] (execution rules §3), host local time.
@@ -248,7 +511,10 @@ function Write-RunRecord {
     [Nullable[int64]]$MemPeak,
     [string]$MemLimit,
     [int]$ExitCode,
-    [string[]]$Extra = @()
+    [string[]]$Extra = @(),
+    [object[]]$Inputs = @(),
+    [pscustomobject]$Policy,
+    [string]$ImageId
   )
   $commits = @()
   if ($Before.IsRepo -and $Before.Head -and $After.Head -and $Before.Head -ne $After.Head) {
@@ -278,9 +544,38 @@ function Write-RunRecord {
     "| output folder | ``$OutDir`` |",
     ""
   )
+  $md += "## Environment"
+  $imageText = if ($ImageId) { '`' + $ImageId + '`' } else { "(unknown)" }
+  $md += "- image: $imageText"
+  if ($Policy) {
+    $md += "- data policy: ``$($Policy.File)`` at ``$($Policy.Branch)`` commit ``$($Policy.Commit)`` of ``$($Policy.Repo)``"
+  } else {
+    $md += "- data policy: (not read: no data declared)"
+  }
+  $md += ""
   $md += "## Data (read-only)"
   if (@($DataMounts).Count -eq 0) { $md += "- (none declared)" }
-  foreach ($m in @($DataMounts)) { $md += "- ``/data/$($m.Name)`` <- ``$($m.Path)``" }
+  $byName = @{}
+  foreach ($r in @($Inputs)) { $byName[$r.name] = $r }
+  if (@($Inputs).Count -gt 0) {
+    $md += "| mount | dataset | version | manifest sha256 | check before mount | result |"
+    $md += "|---|---|---|---|---|---|"
+  }
+  foreach ($m in @($DataMounts)) {
+    $r = $byName[$m.Name]
+    if ($r) {
+      $md += "| ``/data/$($r.name)`` <- ``$($r.path)`` | $($r.dataset) | $($r.version) | ``$($r.manifest_sha256)`` | $($r.check) | $($r.result) |"
+    } else {
+      $md += "- ``/data/$($m.Name)`` <- ``$($m.Path)`` (not checked)"
+    }
+  }
+  if (@($Inputs).Count -gt 0) {
+    $md += ""
+    $md += "Inputs for the preservation ledger (``inputs``):"
+    $md += '```json'
+    $md += (ConvertTo-Json -InputObject @($Inputs) -Depth 4)
+    $md += '```'
+  }
   $md += ""
   $md += "## Commits made in this run"
   if ($commits.Count -eq 0) { $md += "- (none)" } else { $md += ($commits | ForEach-Object { "- $_" }) }

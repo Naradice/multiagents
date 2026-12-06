@@ -88,6 +88,138 @@ try {
     $s = Get-DirSize $empty
     Assert-True ($s.Files -eq 0 -and $s.Bytes -eq 0) "got $($s.Files) files, $($s.Bytes) bytes"
   }
+  # ── Declared inputs (S7 M1) ──
+  # A closed version folder as ops/preservation/preserve.py writes it: "<sha256>  <rel>\n", LF, UTF-8.
+  function New-ClosedVersion([string]$Dir, [hashtable]$Files) {
+    New-Item -ItemType Directory -Path $Dir -Force | Out-Null
+    foreach ($k in $Files.Keys) {
+      $f = Join-Path $Dir $k
+      New-Item -ItemType Directory -Path (Split-Path -Parent $f) -Force | Out-Null
+      [System.IO.File]::WriteAllText($f, $Files[$k])
+    }
+    $lines = foreach ($k in ($Files.Keys | ForEach-Object { $_.Replace('\', '/') } | Sort-Object)) {
+      "$((Get-FileHash -LiteralPath (Join-Path $Dir $k) -Algorithm SHA256).Hash.ToLowerInvariant())  $k`n"
+    }
+    [System.IO.File]::WriteAllText((Join-Path $Dir "MANIFEST.sha256"), ($lines -join ""))
+    return (Get-FileHash -LiteralPath (Join-Path $Dir "MANIFEST.sha256") -Algorithm SHA256).Hash.ToLowerInvariant()
+  }
+  $dsRoot = Join-Path $tmp "datasets\tiny"
+  $v1 = Join-Path $dsRoot "v1"
+  $v1Sha = New-ClosedVersion $v1 @{ "a.csv" = "x,y`n1,2`n"; "sub/b.txt" = "hello" }
+
+  Check "data: name=path@sha256 parsed; bad hash refused" {
+    $m = ConvertTo-DataMounts @("tiny=$v1@$($v1Sha.ToUpperInvariant())")
+    Assert-True ($m[0].ExpectedSha256 -eq $v1Sha -and $m[0].Path -eq (Get-NormalizedPath $v1)) "parse"
+    Assert-True ($null -eq (ConvertTo-DataMounts @("tiny=$v1"))[0].ExpectedSha256) "no hash"
+    Assert-Throws { ConvertTo-DataMounts @("tiny=$v1@abc") } "Invalid hash"
+  }
+  Check "manifest: full check passes on a closed version" {
+    $r = Test-DatasetManifest -Dir $v1 -ExpectedSha256 $v1Sha
+    Assert-True ($r.Mode -eq "full" -and $r.Files -eq 2 -and $r.Bytes -eq 13) "got $($r.Files) files $($r.Bytes) bytes"
+    Assert-Throws { Test-DatasetManifest -Dir $v1 -ExpectedSha256 $v1Sha -Mode "light" } "Unknown data check mode"
+  }
+  Check "manifest: a different declared hash stops" {
+    Assert-Throws { Test-DatasetManifest -Dir $v1 -ExpectedSha256 ("0" * 64) } "Manifest hash differs"
+  }
+  Check "manifest: a changed, extra or missing file stops" {
+    $v = Join-Path $dsRoot "v9"
+    $sha = New-ClosedVersion $v @{ "a.csv" = "1"; "b.csv" = "2" }
+    [System.IO.File]::WriteAllText((Join-Path $v "a.csv"), "9")
+    Assert-Throws { Test-DatasetManifest -Dir $v -ExpectedSha256 $sha } "differs from its manifest"
+    [System.IO.File]::WriteAllText((Join-Path $v "a.csv"), "1")
+    [System.IO.File]::WriteAllText((Join-Path $v "c.csv"), "3")
+    Assert-Throws { Test-DatasetManifest -Dir $v -ExpectedSha256 $sha } "not in its manifest"
+    Remove-Item -LiteralPath (Join-Path $v "c.csv"), (Join-Path $v "b.csv")
+    Assert-Throws { Test-DatasetManifest -Dir $v -ExpectedSha256 $sha } "missing 'b.csv'"
+    Assert-Throws { Test-DatasetManifest -Dir $d1 -ExpectedSha256 $sha } "not closed"
+  }
+  Check "identity: _staging and non-version folders are refused" {
+    $id = Get-DatasetIdentity $v1
+    Assert-True ($id.Dataset -eq "tiny" -and $id.Version -eq "v1") "identity"
+    Assert-Throws { Get-DatasetIdentity (Join-Path $dsRoot "_staging\v2") } "_staging"
+    Assert-Throws { Get-DatasetIdentity (Join-Path $dsRoot "_staging") } "_staging"
+    Assert-Throws { Get-DatasetIdentity (Join-Path $dsRoot "V2 final") } "not a version folder"
+  }
+  Check "policy: datasets list read strictly" {
+    $txt = "study: t`ndatasets:   # versions`n  - name: tiny`n    version: v1`n    path: D:\Data\t\datasets\tiny\v1   # here`n    manifest_sha256: `"$v1Sha`"`n    restricted: false`n  - name: 'o''k'`n    path: 'C:\x\y'`nsources:`n  - id: s`n"
+    $d = ConvertFrom-PolicyDatasets $txt
+    Assert-True ($d.Count -eq 2) "count $($d.Count)"
+    Assert-True ($d[0].path -eq 'D:\Data\t\datasets\tiny\v1' -and $d[0].manifest_sha256 -eq $v1Sha) "values"
+    Assert-True ($d[1].name -eq "o'k" -and $d[1].path -eq 'C:\x\y') "quoted"
+    Assert-True ((ConvertFrom-PolicyDatasets "datasets: []`n").Count -eq 0) "empty"
+    Assert-Throws { ConvertFrom-PolicyDatasets "sources: []`n" } "no 'datasets:'"
+    Assert-Throws { ConvertFrom-PolicyDatasets "datasets:`n  - path: `"D:\\x`"`n" } "single quotes"
+    Assert-Throws { ConvertFrom-PolicyDatasets "datasets:`n  - path: [a, b]`n" } "plain or quoted"
+    Assert-Throws { ConvertFrom-PolicyDatasets "datasets:`n  - name: a`n  junk`n" } "not supported"
+  }
+  Check "url credentials are not recorded" {
+    Assert-True ((Hide-UrlCredential "https://u:tok@github.com/o/r.git") -eq "https://github.com/o/r.git") "hidden"
+  }
+
+  $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
+  if ($hasGit) {
+    $repo = Join-Path $tmp "policy-repo"
+    New-Item -ItemType Directory -Path (Join-Path $repo "policy") -Force | Out-Null
+    $v2 = Join-Path $dsRoot "v2"
+    $v2Sha = New-ClosedVersion $v2 @{ "a.csv" = "v2" }
+    $rv = Join-Path $dsRoot "v1-confirmatory"
+    $rvSha = New-ClosedVersion $rv @{ "h.csv" = "holdout" }
+    $policyText = "datasets:`n  - name: tiny`n    version: v1`n    path: '$v1'`n    manifest_sha256: $v1Sha`n  - name: tiny`n    path: '$rv'`n    manifest_sha256: $rvSha`n    restricted: true`n"
+    [System.IO.File]::WriteAllText((Join-Path $repo "policy\data.yaml"), $policyText)
+    & git -C $repo init -q -b main 2>$null
+    & git -C $repo -c core.autocrlf=false -c user.name=t -c user.email=t@localhost add -A
+    & git -C $repo -c core.autocrlf=false -c user.name=t -c user.email=t@localhost commit -q -m policy
+    $head = (& git -C $repo rev-parse HEAD)
+    # A work branch that adds v2 is not signed: only main counts.
+    & git -C $repo checkout -q -b work
+    [System.IO.File]::WriteAllText((Join-Path $repo "policy\data.yaml"), $policyText + "  - name: tiny`n    path: '$v2'`n    manifest_sha256: $v2Sha`n")
+    & git -C $repo -c core.autocrlf=false -c user.name=t -c user.email=t@localhost commit -q -am "add v2"
+    & git -C $repo checkout -q main
+
+    Check "policy: read from main of a throwaway clone, commit recorded" {
+      $p = Get-DataPolicy -Repo $repo
+      Assert-True ($p.Commit -eq $head -and $p.Branch -eq "main" -and $p.Datasets.Count -eq 2) "commit $($p.Commit)"
+      Assert-Throws { Get-DataPolicy -Repo $repo -File "policy/none.yaml" } "has no 'policy/none.yaml'"
+      Assert-Throws { Get-DataPolicy -Repo $repo -Branch "nope" } "Could not read branch"
+      Assert-Throws { Get-DataPolicy -Repo "" } "-PolicyRepo is required"
+      Assert-Throws { Get-DataPolicy -Repo $repo -ForbiddenRoots @($tmp) } "overlaps"
+    }
+    Check "inputs: in-policy version passes; record has version, hash and policy commit" {
+      $p = Get-DataPolicy -Repo $repo
+      $r = Assert-DataInputs -DataMounts (ConvertTo-DataMounts @("tiny=$v1@$v1Sha")) -Policy $p
+      Assert-True ($r.Count -eq 1 -and $r[0].version -eq "v1" -and $r[0].manifest_sha256 -eq $v1Sha -and $r[0].policy_commit -eq $head -and $r[0].check -match '^full sha256: 2 files') "record"
+    }
+    Check "inputs: the three refusals (wrong hash, _staging, version outside the policy)" {
+      $p = Get-DataPolicy -Repo $repo
+      Assert-Throws { Assert-DataInputs -DataMounts (ConvertTo-DataMounts @("tiny=$v1@$('0' * 64)")) -Policy $p } "not the one in the policy"
+      $st = Join-Path $dsRoot "_staging\v3"; $stSha = New-ClosedVersion $st @{ "a.csv" = "s" }
+      Assert-Throws { Assert-DataInputs -DataMounts (ConvertTo-DataMounts @("tiny=$st@$stSha")) -Policy $p } "_staging"
+      Assert-Throws { Assert-DataInputs -DataMounts (ConvertTo-DataMounts @("tiny=$v2@$v2Sha")) -Policy $p } "not in the policy"
+    }
+    Check "inputs: no declared hash, restricted version, and content drift are refused" {
+      $p = Get-DataPolicy -Repo $repo
+      Assert-Throws { Assert-DataInputs -DataMounts (ConvertTo-DataMounts @("tiny=$v1")) -Policy $p } "no declared manifest hash"
+      Assert-Throws { Assert-DataInputs -DataMounts (ConvertTo-DataMounts @("h=$rv@$rvSha")) -Policy $p } "restricted"
+      $f = Join-Path $v1 "a.csv"; $orig = [System.IO.File]::ReadAllText($f)
+      [System.IO.File]::WriteAllText($f, "tampered")
+      try { Assert-Throws { Assert-DataInputs -DataMounts (ConvertTo-DataMounts @("tiny=$v1@$v1Sha")) -Policy $p } "differs from its manifest" }
+      finally { [System.IO.File]::WriteAllText($f, $orig) }
+    }
+    Check "RUN.md: inputs, image and policy commit are written" {
+      $p = Get-DataPolicy -Repo $repo
+      $m = ConvertTo-DataMounts @("tiny=$v1@$v1Sha")
+      $r = Assert-DataInputs -DataMounts $m -Policy $p
+      $o = Join-Path $tmp "runrec"; New-Item -ItemType Directory -Path $o | Out-Null
+      $snap = Get-GitSnapshot $ws
+      Write-RunRecord -OutDir $o -RunId "20261206-1400_t" -Profile "base" -Cli "claude" -Workspace $ws -DataMounts $m `
+        -Before $snap -After $snap -Start (Get-Date) -End (Get-Date) -MemPeak $null -MemLimit "4g" -ExitCode 0 `
+        -Inputs $r -Policy $p -ImageId "sha256:abc"
+      $t = Get-Content -LiteralPath (Join-Path $o "RUN.md") -Raw
+      Assert-True ($t -match 'image: `sha256:abc`') "image"
+      Assert-True ($t -match "commit ``$head``") "policy commit"
+      Assert-True ($t -match [regex]::Escape($v1Sha) -and $t -match '"version": "v1"') "inputs"
+    }
+  }
   Check "override: single quotes in paths are escaped" {
     Assert-True ((ConvertTo-YamlString "C:\a'b") -eq "'C:\a''b'") "yaml quoting"
   }

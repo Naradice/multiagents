@@ -9,12 +9,20 @@
     cli              -> -Cli claude|codex
     stage: 2         -> /data and /out are mounted (stage 1 = docker/sandbox.ps1 without -OutRoot)
     workspace        -> -Workspace   (a sandbox clone, mounted at /workspace)
-    data[].name/path -> -Data name=path,...  (each read-only at /data/<name>; nothing else is mounted)
+    data[].name/path/manifest_sha256
+                     -> -Data name=path@sha256,...  (each read-only at /data/<name>; nothing else is mounted)
+    (data policy)    -> -PolicyRepo <research repo URL> [-PolicyBranch main] [-PolicyFile policy/data.yaml]
     run_id           -> -RunId <id> | auto (then -RunName <short-name>)
     (output root)    -> -OutRoot D:\Data\<study>\runs  (/out = <OutRoot>\<run ID>, must not exist yet)
     mem              -> -Mem 4g
     gpu              -> -Gpu none|0|1|all
     push: host       -> nothing is pushed from the container; push the work branch from the host.
+
+  Before anything is created or mounted, every declared version is checked (data rules S7 4.1):
+  not under _staging; listed in the policy file as merged on the research repo's main (read from a
+  throwaway host-side clone of -PolicyRepo, never from the workspace clone); its MANIFEST.sha256
+  hashes to the declared value; and every file matches the manifest (full sha256 on every run).
+  Any difference stops the run with nothing started.
 
   Each run recreates the container (so the cgroup memory peak is per run), runs the CLI on
   PROMPT.md, then writes <OutRoot>\<run ID>\RUN.md (execution rules §9) and stops the container.
@@ -22,7 +30,8 @@
 
 .EXAMPLE
   .\docker\base\run.ps1 -Workspace C:\AIWS\research\sandbox\dual_sampling `
-      -Data mnist=D:\Data\dual_sampling\datasets\mnist\v1 `
+      -Data mnist=D:\Data\dual_sampling\datasets\mnist\v1@<sha256 of its MANIFEST.sha256> `
+      -PolicyRepo https://github.com/<owner>/dual_sampling.git `
       -OutRoot D:\Data\dual_sampling\runs -RunName ds-e0 -PromptFile .\task.md
   .\docker\base\run.ps1 -Workspace C:\AIWS\research\sandbox\x -Shell    # interactive shell (e.g. login)
   .\docker\base\run.ps1 -Down
@@ -32,6 +41,9 @@ param(
   [ValidateSet("claude", "codex")]
   [string]$Cli = "claude",
   [string[]]$Data = @(),
+  [string]$PolicyRepo,
+  [string]$PolicyBranch = "main",
+  [string]$PolicyFile = "policy/data.yaml",
   [string]$OutRoot,
   [string]$RunId = "auto",
   [string]$RunName,
@@ -67,6 +79,14 @@ if ($Down) {
 
 $ws = Resolve-MountDir $Workspace "-Workspace" -AllowBroad:$AllowBroadMount
 $dataMounts = ConvertTo-DataMounts $Data
+$policy = $null
+$inputs = @()
+if ($dataMounts.Count -gt 0) {
+  $policy = Get-DataPolicy -Repo $PolicyRepo -Branch $PolicyBranch -File $PolicyFile `
+    -ForbiddenRoots (@($ws) + @($dataMounts | ForEach-Object { $_.Path }))
+  Write-Host "Data policy: $($policy.File) at $($policy.Branch) $($policy.Commit)" -ForegroundColor Cyan
+  $inputs = Assert-DataInputs -DataMounts $dataMounts -Policy $policy -Mode "full"
+}
 $otherSandbox = if ($env:SANDBOX_NAME) { $env:SANDBOX_NAME } else { "multiagents-sandbox" }
 Assert-NoOtherSandbox -Self $container -Others @($otherSandbox) -AllowConcurrent:$AllowConcurrent
 
@@ -98,6 +118,7 @@ $env:SANDBOX_MEM_LIMIT = $Mem
 # RUN.md in the run folder. -1 means "aborted before the CLI finished" (build, start or an exception).
 $exitCode = -1
 $failure = $null
+$imageId = $null
 $extra = @()
 $before = Get-GitSnapshot $ws
 $start = Get-Date
@@ -110,6 +131,7 @@ try {
   }
   & docker @($composeArgs + @("up", "-d", "--force-recreate"))
   if ($LASTEXITCODE -ne 0) { throw "docker compose up failed (exit $LASTEXITCODE)." }
+  $imageId = (docker inspect -f '{{.Image}}' $container 2>$null)
 
   # G1 evidence: nothing but the entrypoint's `sleep` should be running (no broker, no dashboard).
   $procs = @(docker exec $container ps -eo args --no-headers 2>$null | Where-Object { $_ -and $_ -notmatch '^ps ' })
@@ -151,11 +173,13 @@ try {
   if ($failure) { $extra += ""; $extra += "**Aborted:** $failure" }
   $end = Get-Date
   $memPeak = Get-ContainerMemoryPeak $container
+  if (-not $imageId) { $imageId = (docker image inspect -f '{{.Id}}' $SandboxBaseImage 2>$null) }
   $after = Get-GitSnapshot $ws
   if ($outDir) {
     Write-RunRecord -OutDir $outDir -RunId $RunId -Profile "base (profile 1)" -Cli $Cli -Workspace $ws `
       -DataMounts $dataMounts -Before $before -After $after -Start $start -End $end `
-      -MemPeak $memPeak -MemLimit $Mem -ExitCode $exitCode -Extra $extra
+      -MemPeak $memPeak -MemLimit $Mem -ExitCode $exitCode -Extra $extra `
+      -Inputs $inputs -Policy $policy -ImageId "$imageId"
   }
   if (-not $KeepRunning) {
     & docker @($composeArgs + @("down")) 2>$null | Out-Null
