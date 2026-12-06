@@ -20,7 +20,8 @@ Broker もチームも使わず、CLI を非対話で1回動かします。実�
 
 ```powershell
 .\docker\base\run.ps1 -Workspace C:\AIWS\research\sandbox\<研究> `
-    -Data <名前>=D:\Data\<研究>\datasets\<名前>\<版> `
+    -Data <名前>=D:\Data\<研究>\datasets\<名前>\<版>@<MANIFEST.sha256 の sha256> `
+    -PolicyRepo <研究のリポジトリの URL> `
     -OutRoot D:\Data\<研究>\runs -RunName <短い名前> -PromptFile .\task.md
 # ログインだけしたいとき（出力フォルダなし）
 .\docker\base\run.ps1 -Workspace C:\AIWS\research\sandbox\<研究> -Shell
@@ -34,11 +35,34 @@ Broker もチームも使わず、CLI を非対話で1回動かします。実�
 | `cli` | `-Cli claude\|codex` | `codex` は 2026-12-29 以降に確認（未確認） |
 | `stage: 2` | `-OutRoot`（と `-Data`） | 段階1は `sandbox.ps1` を `-OutRoot` なしで |
 | `workspace` | `-Workspace` | sandbox の clone。`/workspace` にマウント |
-| `data[].name` / `data[].path` | `-Data name=path,...` | 宣言したものだけ、`/data/<name>` に読み取り専用 |
+| `data[].name` / `data[].path` / `data[].manifest_sha256` | `-Data name=path@sha256,...` | 宣言したものだけ、確かめてから `/data/<name>` に読み取り専用 |
+| （データの方針） | `-PolicyRepo <URL>`（`-PolicyBranch main`、`-PolicyFile policy/data.yaml`） | `-Data` があるときは必須。下の「入力の確かめ」 |
 | `run_id` | `-RunId <ID>` / `auto`＋`-RunName` | `<YYYYMMDD-HHMM>_<短い名前>[_sm<ID>]` |
 | `mem` | `-Mem 4g` | 既定 4g |
 | `gpu` | `-Gpu none\|0\|1\|all` | |
 | `push: host` | （なし） | コンテナの中からは push しない。ホストの担当が作業ブランチを push |
+
+### 入力の確かめ（データの取り決め S7、マウントの前）
+
+`-Data` で宣言した版ごとに、次をすべて通ったときだけマウントします。1つでも違えば、出力フォルダもコンテナも作らずに止まります。
+
+1. 宣言に `@<sha256>`（その版の `MANIFEST.sha256` のファイルの sha256）がある。
+2. パスに `_staging` を含まない。最後のフォルダが版の名前（英小文字・数字・`-`・`_`）。junction / symlink を含まない。
+3. **データの方針**に、そのパスと同じハッシュで載っている（`restricted: true` の版は、holdout の承認の確かめがまだ無いので拒否）。方針は `-PolicyRepo` の `main` を、ホストの一時的な bare clone で読みます。**作業先の clone からは読みません**（コンテナから `origin/main` や `.git/config` を書き換えられるため）。作業先やデータと重なるローカルのパスは拒否します。
+4. `MANIFEST.sha256` のハッシュが宣言と一致し、**全ファイルの sha256** がマニフェストと一致する（余分・欠けも止める）。マニフェストの形は保全の道具（`ops/preservation/preserve.py`）と同じ「`<sha256>␣␣<相対パス>`」。当面は大きさに関係なく毎回すべて（人の決定 2026-12-06）。確かめ方は `Assert-DataInputs -Mode` で、境目と軽い確かめを後で足せます。
+
+方針のファイル（`policy/data.yaml`）で起動の口が読むのは `datasets:` だけです（`- key: value` の並び。引用は単引用符か、引用なし）：
+
+```yaml
+datasets:
+  - name: fx_usdjpy
+    version: v1
+    path: 'D:\Data\finance\datasets\fx_usdjpy\v1'
+    manifest_sha256: <64桁>
+    restricted: false
+```
+
+`RUN.md` には、image の ID、方針の commit、入力ごとの版・ハッシュ・確かめ方・結果と、保全の台帳の `inputs` にそのまま写せる JSON が出ます。
 
 - `/out` は `<OutRoot>\<実行 ID>`。**既にあれば何も始めずに止まります**。作業先やデータの中は指定できません。
 - `/out` には `PROMPT.md`、CLI の出力（`cli.jsonl`、`cli.stderr`）、終わった後にホストが書く `RUN.md`（実行 ID、作業先の commit の前後と一覧、`.git/config` が変わっていないか、時間、cgroup のメモリの最大、出力の大きさ、起動時のプロセス）が残ります。
