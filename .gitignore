@@ -29,3 +29,7 @@ Thumbs.db
 docker/.env
 docker/.gpu-override.yml
 docker/.mount-override.yml
+
+# Python bytecode (docker/collect tests and imports)
+__pycache__/
+*.pyc
