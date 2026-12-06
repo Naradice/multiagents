@@ -68,6 +68,11 @@ try {
     Assert-True ($y -match "target: /data/tiny\s+read_only: true") "data ro"
     Assert-True ($y -match "target: /out") "out"
     Assert-True ($y -match 'CUDA_VISIBLE_DEVICES: "1"') "gpu env"
+    # device_ids / count belong to the list item '- driver: nvidia' (same indent as its other keys);
+    # one level less made compose refuse the file ("did not find expected '-' indicator").
+    Assert-True ($y -match "(?m)^            - driver: nvidia\r?\n              device_ids: \['1'\]\r?\n              capabilities: \[gpu\]") "gpu device list item"
+    $ya = Get-Content -LiteralPath (New-MountOverride -Service "base" -Path (Join-Path $tmp "all.yml") -Gpu "all") -Raw
+    Assert-True ($ya -match "(?m)^            - driver: nvidia\r?\n              count: all\r?\n              capabilities: \[gpu\]") "gpu all list item"
     Assert-True ($y -match "device_ids: \['1'\]") "gpu device"
   }
   # ── Earlier runs read-only at /in/<name> (launcher plan part 2, R2) ──
