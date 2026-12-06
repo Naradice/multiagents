@@ -87,10 +87,11 @@ datasets:
 ```powershell
 .\docker\collect\collect.ps1 -Source <取得元の名前> -Version <版> `
     -DatasetsRoot D:\Data\<研究>\datasets -PolicyRepo <研究のリポジトリの URL> -PolicyFile <方針のパス> `
-    -OutRoot D:\Data\<研究>uns -RunName <短い名前>
+    -OutRoot D:\Data\<研究>
+uns -RunName <短い名前>
 ```
 
-- 方針（`main` のもの。読み方は `run.ps1` と同じ一時的な bare clone）の `sources:` に載った取得元だけを動かします。**取得のスクリプトも同じ commit から取り出す**ので、merge されたスクリプトだけが動きます。
+- 方針（`main` のもの。読み方は `run.ps1` と同じ一時的な bare clone）の `sources:` に載った取得元だけを動かします。**取得のスクリプトも同じ commit から取り出す**ので、merge されたスクリプトだけが動きます。ブランチは `main` に固定で、引数では変えられません（`run.ps1` の `-PolicyBranch` に当たるものは無い）。方針の確かめは Docker に触る前に行うので、止まるときは何も作りません。
   ```yaml
   sources:
     - name: ecb_eurofxref
@@ -106,7 +107,7 @@ datasets:
 - 終わるとコンテナが `SOURCE.md` と `MANIFEST.sha256` / `MANIFEST.tsv`（保全の道具と同じ形・同じ並び）を書き、ホストが全ファイルを確かめて、`<OutRoot>\<実行 ID>\COLLECT.md`（image の ID と大きさ、cgroup のメモリの最大、読んだ URL、書けた場所の確かめ）を書きます。
 - `<版>` か `_staging\<版>` が既にある、方針に無い取得元、版の名前が違う、ほかのサンドボックスが動いている、のどれでも、何も作らずに止まります。失敗したときは `_staging` を消さずに残します（消すのは人）。
 - 公開と登録は Study Manager の保全の道具で行います：`preserve.py publish <_staging\版>` → `register <版> --study … --requirement …` → `catalog <版> --study … --origin collected`。
-- 確かめ：`python -I docker/collect/test_collect.py`（`bun test` からも実行）。
+- 確かめ：`python -I docker/collect/test_collect.py` と `pwsh -File docker/collect/collect.tests.ps1`（どちらも `bun test` からも実行）。後者に `MULTIAGENTS_DOCKER_TESTS=1` を付けると、コンテナを実際に動かす2件（成功と失敗）も走ります。
 
 ## 隔離される内容
 - コンテナから見えるホストファイルは **`-ProjectDir` で指定した 1 プロジェクトのみ**（`/workspace`）。`C:\Users` や他の `C:\AIWS` フォルダは物理的に不可視。

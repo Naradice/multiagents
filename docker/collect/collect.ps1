@@ -40,7 +40,6 @@ param(
   [Parameter(Mandatory)] [string]$Version,
   [Parameter(Mandatory)] [string]$DatasetsRoot,
   [Parameter(Mandatory)] [string]$PolicyRepo,
-  [string]$PolicyBranch = "main",
   [string]$PolicyFile = "policy/data.yaml",
   [Parameter(Mandatory)] [string]$OutRoot,
   [string]$RunId = "auto",
@@ -57,6 +56,9 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "..\base\sandbox-lib.ps1")
 
 $CollectImage = "sandbox-collect:local"
+# Fixed, not a parameter: the signature is a merge into main, so the policy and the collection script
+# are read from main only. Any other branch would run code nobody has reviewed (PR #5 review).
+$PolicyBranch = "main"
 $NameRe = '^[a-z0-9][a-z0-9_-]{0,127}$'
 
 function Get-SourceEntry([pscustomobject]$Policy, [string]$Name) {
@@ -82,11 +84,6 @@ function Get-SourceEntry([pscustomobject]$Policy, [string]$Name) {
 function Get-Field([pscustomobject]$Entry, [string]$Key) {
   if ($Entry.PSObject.Properties[$Key]) { return "$($Entry.$Key)" } else { return "" }
 }
-
-Assert-DockerRunning
-Assert-NoOtherSandbox -Self "" -Others @(
-  $(if ($env:SANDBOX_BASE_NAME) { $env:SANDBOX_BASE_NAME } else { "sandbox-base" }),
-  $(if ($env:SANDBOX_NAME) { $env:SANDBOX_NAME } else { "multiagents-sandbox" })) -AllowConcurrent:$AllowConcurrent
 
 if ($Version -cnotmatch $NameRe) { throw "Invalid -Version '$Version'. Use lowercase letters, digits, '-' and '_' (e.g. v1 or 20261206)." }
 $root = Resolve-MountDir $DatasetsRoot "-DatasetsRoot"
@@ -130,7 +127,12 @@ try {
     if ($p -match ',') { throw "Path '$p' contains a comma, which docker --mount cannot take." }
   }
 
-  # 3. Image (built from docker/collect only).
+  # 3. Docker, one sandbox at a time, and the image (built from docker/collect only). Checked after the
+  #    policy, so every refusal above happens without Docker and before anything is created.
+  Assert-DockerRunning
+  Assert-NoOtherSandbox -Self "" -Others @(
+    $(if ($env:SANDBOX_BASE_NAME) { $env:SANDBOX_BASE_NAME } else { "sandbox-base" }),
+    $(if ($env:SANDBOX_NAME) { $env:SANDBOX_NAME } else { "multiagents-sandbox" })) -AllowConcurrent:$AllowConcurrent
   $imageMissing = -not (docker image ls -q $CollectImage)
   if ($Rebuild -or $imageMissing) {
     Write-Host "Building $CollectImage ..." -ForegroundColor Cyan
@@ -180,7 +182,14 @@ try {
   & docker @runArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log | Out-Host
   $exitCode = $LASTEXITCODE
   $line = @(Get-Content -LiteralPath $log -Encoding UTF8 | Where-Object { $_ -like "COLLECT_SUMMARY *" }) | Select-Object -Last 1
-  if ($line) { $summary = $line.Substring(16) | ConvertFrom-Json }
+  if ($line) {
+    # Every key the record reads, present even when the container failed early (StrictMode).
+    $raw = $line.Substring(16) | ConvertFrom-Json
+    $summary = [pscustomobject]@{}
+    foreach ($k in @("ok", "error", "manifest_sha256", "memory_peak_bytes", "writable", "requests")) {
+      $summary | Add-Member -NotePropertyName $k -NotePropertyValue $(if ($raw.PSObject.Properties[$k]) { $raw.$k } else { $null })
+    }
+  }
   if ($exitCode -ne 0) { throw "The collection failed (exit $exitCode): $(if ($summary) { $summary.error } else { 'no summary' }). _staging is left as it is." }
 
   # 4. Host-side check of what the container wrote.

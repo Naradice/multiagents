@@ -18,3 +18,16 @@ test.skipIf(!python)("docker/collect entrypoint and collectlib checks pass", () 
   expect(out).toContain("OK");
   expect(proc.exitCode).toBe(0);
 }, 60_000);
+
+// Refusals of collect.ps1 before Docker (branch pinned to main, unmerged source/script, existing version).
+const pwsh = Bun.which("pwsh");
+const git = Bun.which("git");
+const launcherChecks = join(import.meta.dir, "..", "docker", "collect", "collect.tests.ps1");
+
+test.skipIf(!pwsh || !git)("docker/collect/collect.ps1 refuses before Docker and creates nothing", () => {
+  const proc = Bun.spawnSync([pwsh!, "-NoProfile", "-NonInteractive", "-File", launcherChecks], { stdout: "pipe", stderr: "pipe" });
+  const out = new TextDecoder().decode(proc.stdout) + new TextDecoder().decode(proc.stderr);
+  if (proc.exitCode !== 0) console.error(out);
+  expect(out).toContain("all checks passed");
+  expect(proc.exitCode).toBe(0);
+}, 120_000);
