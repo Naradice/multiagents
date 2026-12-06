@@ -4,17 +4,24 @@
 
 .DESCRIPTION
   Stage 1: -ProjectDir only (the project at /workspace).
-  Stage 2: add -OutRoot (and -Data name=path,...): /data/<name> read-only, /out = <OutRoot>\<run ID>,
-  which must not exist yet. Same mounts and guards as profile 1 (docker/base/run.ps1).
+  Stage 2: add -OutRoot (and -Data name=path@<manifest sha256>,... with -PolicyRepo): /data/<name>
+  read-only, /out = <OutRoot>\<run ID>, which must not exist yet. Same mounts and the same input
+  checks as profile 1 (docker/base/run.ps1): every declared version is checked against the policy
+  on main of -PolicyRepo and its manifest before anything starts.
+  -PrevRun name=<earlier run folder>,... mounts each earlier run's output read-only at /in/<name>.
   -TeamSpec <spec.json> runs a team non-interactively inside the container (docker/run-team.ts),
-  waits until every agent is approved/released, then writes RUN.md into /out. The spec file must
-  be inside -ProjectDir (pass its host path).
+  waits until every agent is approved/released, then writes RUN.md into /out. A spec inside
+  -ProjectDir is read where it is; a spec anywhere else on the host is copied to
+  /out/team-spec.json first, so a launcher never has to put files into the project.
 
 .EXAMPLE
   .\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project
   .\docker\sandbox.ps1 -ProjectDir C:\AIWS\tools\my-project -Gpu 1 -MemLimit 8g
-  .\docker\sandbox.ps1 -ProjectDir C:\AIWS\research\sandbox\ds -Data mnist=D:\Data\ds\datasets\mnist\v1 `
+  .\docker\sandbox.ps1 -ProjectDir C:\AIWS\research\sandbox\ds -Data mnist=D:\Data\ds\datasets\mnist\v1@<sha256> `
+      -PolicyRepo https://github.com/<owner>/ds.git `
       -OutRoot D:\Data\ds\runs -RunName ds-e0 -TeamSpec C:\AIWS\research\sandbox\ds\work\spec_e0.json
+  .\docker\sandbox.ps1 -ProjectDir C:\AIWS\research\sandbox\ds -OutRoot D:\Data\ds\runs -RunName ds-review `
+      -PrevRun compute=D:\Data\ds\runs\20261207-1100_ds-compute -TeamSpec $env:LOCALAPPDATA\runner\spec.json
   .\docker\sandbox.ps1 -ListGpus
   .\docker\sandbox.ps1 -Down
   .\docker\sandbox.ps1 -Reset
@@ -25,6 +32,10 @@ param(
   [string]$Gpu = "none",
   [string]$MemLimit = "",
   [string[]]$Data = @(),
+  [string]$PolicyRepo,
+  [string]$PolicyBranch = "main",
+  [string]$PolicyFile = "policy/data.yaml",
+  [string[]]$PrevRun = @(),
   [string]$OutRoot,
   [string]$RunId = "auto",
   [string]$RunName,
@@ -82,23 +93,44 @@ $resolved = Resolve-MountDir $ProjectDir "-ProjectDir" -AllowBroad:$AllowBroadMo
 $dataMounts = ConvertTo-DataMounts $Data
 if ($dataMounts.Count -gt 0 -and -not $OutRoot) { throw "-Data needs -OutRoot (stage 2 mounts /data and /out together)." }
 if ($TeamSpec -and -not $OutRoot) { throw "-TeamSpec needs -OutRoot: the team's logs and RUN.md go to the run's /out." }
+$prevRuns = ConvertTo-PrevRunMounts $PrevRun
+if ($prevRuns.Count -gt 0 -and -not $OutRoot) { throw "-PrevRun needs -OutRoot (stage 2)." }
+Assert-PrevRunPlacement -PrevRuns $prevRuns -Workspace $resolved -DataMounts $dataMounts
+# Same input checks as profile 1, before anything is created or mounted (data rules S7 4.1).
+$policy = $null
+$inputs = @()
+if ($dataMounts.Count -gt 0) {
+  $policy = Get-DataPolicy -Repo $PolicyRepo -Branch $PolicyBranch -File $PolicyFile `
+    -ForbiddenRoots (@($resolved) + @($dataMounts | ForEach-Object { $_.Path }))
+  Write-Host "Data policy: $($policy.File) at $($policy.Branch) $($policy.Commit)" -ForegroundColor Cyan
+  $inputs = Assert-DataInputs -DataMounts $dataMounts -Policy $policy -Mode "full"
+}
 Assert-NoOtherSandbox -Self $container -Others @($(if ($env:SANDBOX_BASE_NAME) { $env:SANDBOX_BASE_NAME } else { "sandbox-base" })) -AllowConcurrent:$AllowConcurrent
 
 # Resolve the team spec to a container path before anything starts.
 $specInContainer = $null
+$specFull = $null
+$specCopy = $false
 if ($TeamSpec) {
+  if (-not (Test-Path -LiteralPath $TeamSpec -PathType Leaf)) { throw "-TeamSpec '$TeamSpec' is not an existing file." }
   $specFull = Get-NormalizedPath (Resolve-Path -LiteralPath $TeamSpec).Path
-  if (-not (Test-PathInside $specFull $resolved)) {
-    throw "-TeamSpec '$specFull' must be inside -ProjectDir '$resolved' so the container can read it."
+  if (Test-PathInside $specFull $resolved) {
+    $specInContainer = "/workspace/" + ($specFull.Substring($resolved.Length).TrimStart('\') -replace '\\', '/')
+  } else {
+    # Outside the project: copied into the new run folder below and read from /out.
+    $null = Get-Content -LiteralPath $specFull -Raw -Encoding UTF8 | ConvertFrom-Json
+    $specCopy = $true
+    $specInContainer = "/out/team-spec.json"
   }
-  $specInContainer = "/workspace/" + ($specFull.Substring($resolved.Length).TrimStart('\') -replace '\\', '/')
 }
 
 $outDir = $null
 if ($OutRoot) {
   if ($RunId -eq "auto") { $RunId = New-RunId $RunName }
   $outDir = New-RunOutDir -OutRoot $OutRoot -RunId $RunId -Workspace $resolved -DataMounts $dataMounts
+  Assert-PrevRunPlacement -PrevRuns $prevRuns -OutDir $outDir
   Write-Host "Run $RunId -> $outDir" -ForegroundColor Cyan
+  if ($specCopy) { Copy-Item -LiteralPath $specFull -Destination (Join-Path $outDir "team-spec.json") }
 }
 
 $env:SANDBOX_PROJECT_DIR = $resolved
@@ -160,7 +192,7 @@ $dashToken = $env:MULTIAGENTS_DASHBOARD_TOKEN
 
 $composeArgs = @("compose", "-f", $composeFile)
 Remove-Item -LiteralPath $legacyGpuOverride -Force -ErrorAction SilentlyContinue
-$override = New-MountOverride -Service "sandbox" -Path $overrideFile -DataMounts $dataMounts -OutDir $outDir -Gpu $Gpu
+$override = New-MountOverride -Service "sandbox" -Path $overrideFile -DataMounts $dataMounts -OutDir $outDir -Gpu $Gpu -PrevRuns $prevRuns
 if ($override) { $composeArgs += @("-f", $override) }
 if ($Gpu -and $Gpu.Trim().ToLower() -ne "none") { Write-Host "GPU passthrough enabled: $Gpu" -ForegroundColor Yellow }
 
@@ -208,7 +240,8 @@ try {
     $after = Get-GitSnapshot $resolved
     $extra = @()
     if ($TeamSpec) {
-      $extra += @("## Team", "- spec: ``$specInContainer``", "- logs: ``/out/team`` (events.log, messages.jsonl, session.json)",
+      $specNote = if ($specCopy) { " (copied from ``$specFull``, sha256 ``$(Get-FileSha256 (Join-Path $outDir 'team-spec.json'))``)" } else { "" }
+      $extra += @("## Team", "- spec: ``$specInContainer``$specNote", "- logs: ``/out/team`` (events.log, messages.jsonl, session.json)",
                   "- run-team exit: $exitCode (0 = all approved/released, 2 = STOP file, 3 = time limit, 69 = broker not reachable, -1 = not run)")
     } else {
       $extra += @("## Interactive shell", "- the run was an interactive shell; exit code is the shell's (-1 = not started)")
@@ -216,7 +249,8 @@ try {
     if ($failure) { $extra += @("", "**Aborted:** $failure") }
     Write-RunRecord -OutDir $outDir -RunId $RunId -Profile "multiagents (profile 2)" -Cli $(if ($TeamSpec) { "team" } else { "shell" }) `
       -Workspace $resolved -DataMounts $dataMounts -Before $before -After $after -Start $start -End $end `
-      -MemPeak $memPeak -MemLimit $memEffective -ExitCode $exitCode -Extra $extra
+      -MemPeak $memPeak -MemLimit $memEffective -ExitCode $exitCode -Extra $extra `
+      -Inputs $inputs -Policy $policy -PrevRuns $prevRuns
     Write-Host "RUN.md: $(Join-Path $outDir 'RUN.md') (exit $exitCode). The sandbox keeps running until -Down." -ForegroundColor Green
   }
 }

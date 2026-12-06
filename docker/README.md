@@ -32,7 +32,9 @@ Broker もチームも使わず、CLI を非対話で1回動かします。実�
 | `executor:` のキー | 引数 | 備考 |
 |---|---|---|
 | `profile: base` | `docker/base/run.ps1` | `multiagents` なら `docker/sandbox.ps1 -TeamSpec` |
-| `cli` | `-Cli claude\|codex` | `codex` は 2026-12-29 以降に確認（未確認） |
+| `cli` | `-Cli claude\|codex\|none` | `codex` は 2026-12-29 以降に確認（未確認）。`none` は下の「LLM の無い実行」 |
+| `command` | `-Command "<コマンド>"` | `-Cli none` のときだけ。`/workspace` で `bash -c` で動かす |
+| （前の実行） | `-PrevRun name=<前の実行の出力フォルダ>,...` | `/in/<name>` に読み取り専用。①②とも |
 | `stage: 2` | `-OutRoot`（と `-Data`） | 段階1は `sandbox.ps1` を `-OutRoot` なしで |
 | `workspace` | `-Workspace` | sandbox の clone。`/workspace` にマウント |
 | `data[].name` / `data[].path` / `data[].manifest_sha256` | `-Data name=path@sha256,...` | 宣言したものだけ、確かめてから `/data/<name>` に読み取り専用 |
@@ -68,16 +70,34 @@ datasets:
 - `/out` には `PROMPT.md`、CLI の出力（`cli.jsonl`、`cli.stderr`）、終わった後にホストが書く `RUN.md`（実行 ID、作業先の commit の前後と一覧、`.git/config` が変わっていないか、時間、cgroup のメモリの最大、出力の大きさ、起動時のプロセス）が残ります。
 - git はコンテナの中のグローバル設定で `safe.directory` を許可します（作業先の `.git/config` は変えません）。
 
+### LLM の無い実行（`-Cli none -Command`）
+
+長い計算を、チームの節目から切り出して動かすための入口です（起動役 その2 の R1）。CLI は起動しません。
+
+```powershell
+.\docker\base\run.ps1 -Workspace C:\AIWS\research\sandbox\<研究> -Cli none `
+    -Command "python3 scripts/compute.py --out /out" -OutRoot D:\Data\<研究>\runs -RunName <短い名前> `
+    -PrevRun prep=D:\Data\<研究>\runs\<準備の実行 ID>
+```
+
+- コマンドは環境変数で渡し、`timeout`（`-TimeoutMinutes`）の下で `bash -c` で動かします。出力は `/out/command.log`、コマンドは `/out/COMMAND.txt` と `RUN.md` に残ります。終了コードはコマンドのもの（124 は時間切れ）。
+- `RUN.md` に、終わった後のコンテナの中の CLI のプロセスの有無を書きます。
+- `-PrevRun` のフォルダは、`RUN.md` がある（終わった実行の）フォルダだけ。junction・symlink、作業先・データ・新しい出力フォルダと重なるものは拒否します。
+
 ## プロファイル②で `/data`・`/out` を使う（`sandbox.ps1`）
 
 ```powershell
 # 段階2のマウントで、チームを非対話で1回動かす（全員 approved で終わり、RUN.md を書く）
 .\docker\sandbox.ps1 -ProjectDir C:\AIWS\research\sandbox\<研究> `
-    -Data <名前>=D:\Data\<研究>\datasets\<名前>\<版> -OutRoot D:\Data\<研究>\runs -RunName <短い名前> `
+    -Data <名前>=D:\Data\<研究>\datasets\<名前>\<版>@<MANIFEST.sha256 の sha256> -PolicyRepo <研究のリポジトリの URL> `
+    -OutRoot D:\Data\<研究>\runs -RunName <短い名前> `
     -TeamSpec C:\AIWS\research\sandbox\<研究>\<spec>.json
 ```
 
-- `-TeamSpec` は `create_team` と同じ形の JSON（`project_dir`、`agents`、`plan` など）。`-ProjectDir` の中に置きます。コンテナの中で `docker/run-team.ts` が TeamRunner を動かし、ログを `/out/team/` に書きます（ホストの `multiagents-orch` はホストの Broker につながるため使いません）。
+- `-Data` の確かめは①と同じ（上の「入力の確かめ」）。`-PolicyRepo` が要ります。
+- `-PrevRun name=<前の実行の出力フォルダ>` で、前の実行の出力を `/in/<name>` に読み取り専用で見せます（①と同じ決まり）。
+
+- `-TeamSpec` は `create_team` と同じ形の JSON（`project_dir`、`agents`、`plan` など）。`-ProjectDir` の中なら、そのまま読みます。外（例：起動役の置き場）なら、新しい出力フォルダに `team-spec.json` として写し、`/out/team-spec.json` を読みます（研究のリポジトリにファイルを置かずに済む。`RUN.md` に元のパスと sha256）。コンテナの中で `docker/run-team.ts` が TeamRunner を動かし、ログを `/out/team/` に書きます（ホストの `multiagents-orch` はホストの Broker につながるため使いません）。
 - `-TeamSpec` なしなら、これまでどおり対話のシェルが開きます。
 
 ## 収集のコンテナ（`docker/collect/collect.ps1`、データの取り決め S7 の 3-1）

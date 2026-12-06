@@ -70,6 +70,51 @@ try {
     Assert-True ($y -match 'CUDA_VISIBLE_DEVICES: "1"') "gpu env"
     Assert-True ($y -match "device_ids: \['1'\]") "gpu device"
   }
+  # ── Earlier runs read-only at /in/<name> (launcher plan part 2, R2) ──
+  $prev = Join-Path $tmp "runs-prev\20261207-1000_prep"
+  New-Item -ItemType Directory -Path $prev -Force | Out-Null
+  Set-Content -LiteralPath (Join-Path $prev "RUN.md") -Value "# RUN"
+  Check "prev run: name=folder parsed; bad names, duplicates and unfinished folders refused" {
+    $p = ConvertTo-PrevRunMounts @("prep=$prev")
+    Assert-True ($p.Count -eq 1 -and $p[0].Name -eq "prep" -and $p[0].Path -eq (Get-NormalizedPath $prev)) "parse"
+    Assert-True ((ConvertTo-PrevRunMounts @()).Count -eq 0) "empty"
+    Assert-Throws { ConvertTo-PrevRunMounts @("prep=$prev", "prep=$prev") } "given twice"
+    Assert-Throws { ConvertTo-PrevRunMounts @("Prep=$prev") } "Invalid -PrevRun name"
+    Assert-Throws { ConvertTo-PrevRunMounts @("prep") } "Invalid -PrevRun entry"
+    Assert-Throws { ConvertTo-PrevRunMounts @("prep=$ws") } "no RUN.md"
+    Assert-Throws { ConvertTo-PrevRunMounts @("prep=$(Join-Path $tmp 'nope')") } "not an existing directory"
+  }
+  Check "prev run: overlapping the workspace, a dataset or the new output folder is refused" {
+    $p = ConvertTo-PrevRunMounts @("prep=$prev")
+    Assert-PrevRunPlacement -PrevRuns $p -Workspace $ws -DataMounts (ConvertTo-DataMounts @("tiny=$d1")) -OutDir (Join-Path $runs "new")
+    Assert-Throws { Assert-PrevRunPlacement -PrevRuns $p -Workspace (Split-Path -Parent $prev) } "overlaps the workspace"
+    Assert-Throws { Assert-PrevRunPlacement -PrevRuns $p -OutDir $prev } "overlaps the new output folder"
+    Assert-Throws { Assert-PrevRunPlacement -PrevRuns $p -DataMounts @([pscustomobject]@{ Name = "x"; Path = (Join-Path $prev "sub") }) } "overlaps dataset 'x'"
+  }
+  if ($IsWindows) { Check "prev run: a junction inside the folder is refused" {
+    $pj = Join-Path $tmp "runs-prev\20261207-1001_j"
+    New-Item -ItemType Directory -Path $pj | Out-Null
+    Set-Content -LiteralPath (Join-Path $pj "RUN.md") -Value "# RUN"
+    New-Item -ItemType Junction -Path (Join-Path $pj "link") -Target $ws | Out-Null
+    Assert-Throws { ConvertTo-PrevRunMounts @("j=$pj") } "junction or symbolic link"
+  } }
+  Check "override: earlier runs at /in/<name> read-only" {
+    $p = ConvertTo-PrevRunMounts @("prep=$prev")
+    $r = New-MountOverride -Service "base" -Path (Join-Path $tmp "in.yml") -OutDir (Join-Path $runs "y") -PrevRuns $p
+    $y = Get-Content -LiteralPath $r -Raw
+    Assert-True ($y -match "target: /in/prep\s+read_only: true") "in ro"
+    Assert-True ($y -match "target: /out") "out"
+  }
+  Check "RUN.md: earlier runs listed; data mounted without the policy check is flagged" {
+    $o = Join-Path $tmp "runrec-prev"; New-Item -ItemType Directory -Path $o | Out-Null
+    $snap = Get-GitSnapshot $ws
+    Write-RunRecord -OutDir $o -RunId "20261207-1100_t" -Profile "base" -Cli "none" -Workspace $ws `
+      -DataMounts (ConvertTo-DataMounts @("tiny=$d1")) -Before $snap -After $snap -Start (Get-Date) -End (Get-Date) `
+      -MemPeak $null -MemLimit "4g" -ExitCode 0 -PrevRuns (ConvertTo-PrevRunMounts @("prep=$prev"))
+    $t = Get-Content -LiteralPath (Join-Path $o "RUN.md") -Raw
+    Assert-True ($t -match '## Previous runs \(read-only\)' -and $t -match '/in/prep') "prev runs"
+    Assert-True ($t -match 'mounted without the policy check') "unchecked data flagged"
+  }
   Check "override: nothing to add -> no file" {
     $p = Join-Path $tmp "none.yml"
     Set-Content -LiteralPath $p -Value "stale"
