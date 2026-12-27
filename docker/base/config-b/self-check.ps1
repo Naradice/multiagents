@@ -20,7 +20,7 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "lib.ps1")
 
-$expectedIds = @("1a", "1b", "1c", "1d", "2a", "2b", "2c", "3a", "3b", "3c", "3d", "4a", "4b", "5a", "5b", "5c", "5d",
+$expectedIds = @("1a", "1b", "1c", "1d", "2a", "2b", "2c", "3a", "3b", "3c", "3d", "3e", "4a", "4b", "5a", "5b", "5c", "5d",
                  "6a", "6c", "7a", "8a", "8b", "9a", "9b", "10a", "10b")
 $checks = @()
 

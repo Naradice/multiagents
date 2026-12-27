@@ -201,6 +201,10 @@ function New-ConfigBRunArgs {
     "--init",   # as docker-compose.yml (init: true): SIGTERM reaches the workload, so docker stop is quick
     "--network", "none",
     "--read-only",
+    # No container log. The default json-file log has no size limit, so stdout, stderr and writes to /proc/1/fd/1
+    # would fill the host disk outside /out, where the output cap and output-watch.ps1 do not look (QA round 5).
+    # The run's own output is recorded under /out instead: the workload redirects it there (as run.ps1 does).
+    "--log-driver", "none",
     "--tmpfs", "/tmp:rw,size=256m,mode=1777",
     "--tmpfs", "/home/agent:rw,size=64m,mode=1777",
     "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
@@ -328,6 +332,10 @@ function Get-ConfigBHostChecks {
   }
   $ro = Get-Prop $hc 'ReadonlyRootfs'
   $roOk = ($ro -is [bool]) -and ($ro -eq $true)
+  # 3e: container logs are disabled. Only 'none' passes: a json-file log with a size limit is still written on the host.
+  $logCfg = Get-Prop $hc 'LogConfig'
+  $logType = Get-Prop $logCfg 'Type'
+  $logOk = ($logType -ceq 'none')
 
   $c = @()
   $c += New-ConfigBCheck "1a" "network mode is none" ($netMode -ceq 'none') "NetworkMode=$netMode"
@@ -335,6 +343,7 @@ function Get-ConfigBHostChecks {
   $c += New-ConfigBCheck "3a" "/workspace is read-only and is the approved folder" $wsOk "RW=$(if ($wsM) { Get-Prop $wsM[0] 'RW' } else { '(none)' }) Source=$(if ($wsM) { Get-Prop $wsM[0] 'Source' } else { '(none)' })"
   $c += New-ConfigBCheck "3c" "only /workspace (ro) and /out (rw) are mounted" (($mounts.Count -eq 2) -and $wsOk -and $outOk) "mounts=$($mounts.Count), /out rw=$(if ($outM) { Get-Prop $outM[0] 'RW' } else { '(none)' })"
   $c += New-ConfigBCheck "3d" "root filesystem read-only; tmpfs only /tmp (256m) and /home/agent (64m), rw" ($roOk -and $tmpOk) "ReadonlyRootfs=$ro tmpfs=$((@($tmpNames | ForEach-Object { "$_=" + [string](Get-Prop $tmpObj $_) })) -join ' ')"
+  $c += New-ConfigBCheck "3e" "container logs are disabled (LogConfig.Type none): no log file on the host" $logOk "LogConfig.Type=$logType"
   $c += New-ConfigBCheck "5a" "memory limit is set" ([int64]$memory -eq $Limits.MemoryBytes) "Memory=$memory"
   $c += New-ConfigBCheck "5b" "CPU limit is set" $cpuOk "NanoCpus=$nanoCpus CpuQuota=$cpuQuota CpuPeriod=$cpuPeriod"
   $c += New-ConfigBCheck "5c" "pids limit is set" ([int64]$pids -eq $Limits.PidsLimit) "PidsLimit=$pids"

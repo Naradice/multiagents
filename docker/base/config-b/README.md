@@ -86,6 +86,21 @@ mutants are caught. The gate file location is not decided.
    watchers normalize their paths and compare state strings with `-ceq`; the self-check compares ids with `-cnotcontains`.
 6. Test change: the replacement in R3 runs as a thread job, not a new pwsh process (the new process could start after the reader's 2.5 s wait).
 
+## Fifth QA round (container logs)
+
+1. Decision: `--log-driver none` (the run arguments in `New-ConfigBRunArgs`). Reason: Docker's default `json-file` log has no
+   size limit and lives on the host disk outside `/out`, so stdout, stderr and writes to `/proc/1/fd/1` were unbounded and
+   unwatched. Measured on the daemon: with `none`, 30 MB to stdout and 30 MB through `/proc/1/fd/1` complete in about 4 s,
+   the container keeps running and no log file is created. A size-capped `json-file` was rejected: it still writes to the
+   host, just bounded.
+2. The run's own output must go under `/out` (counted by the cap). The workload redirects it there, as `run.ps1` does; a
+   workload whose output goes only to the container log will lose it. The runner must follow this.
+3. Host check `3e`: `HostConfig.LogConfig.Type` must be exactly `none`. Anything else, a missing field included, fails
+   (including a size-limited json-file). `self-check.ps1` expects `3e`.
+4. Tests: `L0` (the run arguments set `--log-driver none`), unit mutants for `3e` (json-file, size-limited json-file,
+   `NONE`, missing), and `L1-real` (30 MB to stdout and to `/proc/1/fd/1` in a real container: `docker logs` returns under 1 MB, and the
+   host check passes).
+
 ## Open (not implemented, by instruction)
 
 - Budget source and manifest field (6c checks only that the given budget is positive and matches the watchdog record).

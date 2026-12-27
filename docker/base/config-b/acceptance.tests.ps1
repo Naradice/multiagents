@@ -181,6 +181,7 @@ function New-InspectFixture {
     HostConfig = [pscustomobject]@{ NetworkMode = 'none'; Memory = 536870912; NanoCpus = 1000000000; CpuQuota = 0; CpuPeriod = 0
       PidsLimit = 64; CapDrop = @('ALL'); CapAdd = @(); SecurityOpt = @('no-new-privileges:true'); Privileged = $false
       ReadonlyRootfs = $true
+      LogConfig = [pscustomobject]@{ Type = 'none'; Config = [pscustomobject]@{} }
       Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777' } }
     Config = [pscustomobject]@{ User = 'agent'; Env = @('PATH=/usr/bin', 'HOME=/home/agent') }
     Mounts = @(
@@ -190,7 +191,7 @@ function New-InspectFixture {
 }
 Check "host checks: the right fixture passes every row" {
   $r = Get-ConfigBHostChecks -Inspect (New-InspectFixture) -Workspace $ws0 -OutDir $out0
-  foreach ($id in @('1a', '2a', '3a', '3c', '3d', '5a', '5b', '5c', '8a', '9a', '10a')) { Assert-Passes $r $id }
+  foreach ($id in @('1a', '2a', '3a', '3c', '3d', '3e', '5a', '5b', '5c', '8a', '9a', '10a')) { Assert-Passes $r $id }
 }
 $hostCases = @(
   @{ Id = '1a'; Mutate = { param($f) $f.HostConfig.NetworkMode = 'bridge' } },
@@ -239,7 +240,12 @@ $hostCases = @(
   @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.SecurityOpt = @('NO-NEW-PRIVILEGES:TRUE') } },
   @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.SecurityOpt = @("no-new-privileges:true`n") } },
   @{ Id = '2a'; Mutate = { param($f) $f.PSObject.Properties.Remove('Mounts') } },
-  @{ Id = '10a'; Mutate = { param($f) $f.Config.PSObject.Properties.Remove('Env') } }
+  @{ Id = '10a'; Mutate = { param($f) $f.Config.PSObject.Properties.Remove('Env') } },
+  # QA round 5: container logs. Only LogConfig.Type 'none' passes; a json-file log, even a size-limited one, fails.
+  @{ Id = '3e'; Mutate = { param($f) $f.HostConfig.LogConfig = [pscustomobject]@{ Type = 'json-file'; Config = [pscustomobject]@{} } } },
+  @{ Id = '3e'; Mutate = { param($f) $f.HostConfig.LogConfig = [pscustomobject]@{ Type = 'json-file'; Config = [pscustomobject]@{ 'max-size' = '10m'; 'max-file' = '2' } } } },
+  @{ Id = '3e'; Mutate = { param($f) $f.HostConfig.LogConfig = [pscustomobject]@{ Type = 'NONE' } } },
+  @{ Id = '3e'; Mutate = { param($f) $f.HostConfig.PSObject.Properties.Remove('LogConfig') } }
 )
 Check "host checks: each row fails when its value is wrong (the control is what catches it)" {
   foreach ($case in $hostCases) {
@@ -894,6 +900,42 @@ Check "T12-real: a container mounting the workspace at /WORKSPACE and tmpfs at /
     $r = Get-ConfigBHostChecks -Inspect $insp -Workspace $ws -OutDir $out
     Assert-Fails $r '3a'
     Assert-Fails $r '3d'
+  } finally { Remove-TestContainer $name }
+}
+
+# ── Fifth QA round: container logs ──
+
+# L0: the run arguments disable the container log (the default json-file log has no size limit).
+Check "L0: New-ConfigBRunArgs disables the container log (--log-driver none)" {
+  $a = New-ConfigBRunArgs -Name "x" -WorkspaceDir $ws0 -OutDir $out0
+  $i = [array]::IndexOf([object[]]$a, '--log-driver')
+  Assert-True ($i -ge 0 -and $a[$i + 1] -ceq 'none') "the run arguments do not set --log-driver none"
+}
+
+# L1-real: a workload writes 30 MB to stdout, then 30 MB through /proc/1/fd/1 from docker exec. Nothing reaches the host log,
+# the run's own output is kept under /out, and the container keeps running.
+function Get-TestLogBytes([string]$Name) {
+  # 'docker logs' reads the json-file log; with the none driver it returns nothing (and an error), so the count is 0.
+  $lines = @(& docker logs $Name 2>$null)
+  $n = 0; foreach ($l in $lines) { $n += ([string]$l).Length + 1 }
+  return $n
+}
+Check "L1-real: 30 MB to stdout and to /proc/1/fd/1 leaves under 1 MB in the container log, and the run's output goes to /out" {
+  $name = New-TestName "l1"; $ws = Join-Path $WorkDir "ws-l1"; $out = Join-Path $WorkDir "out-l1"
+  try {
+    New-Item -ItemType Directory -Path $ws, $out -Force | Out-Null
+    $a = New-ConfigBRunArgs -Name $name -WorkspaceDir $ws -OutDir $out -Command @("sh", "-c", "dd if=/dev/zero bs=1M count=30 2>/dev/null; touch /out/stdout-done; sleep 600")
+    $o = & docker @a 2>&1; Assert-True ($LASTEXITCODE -eq 0) "run: $o"
+    $done = Join-Path $out "stdout-done"
+    $deadline = [datetime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $done) -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    Assert-True (Test-Path -LiteralPath $done) "the workload did not finish its stdout write"
+    $e = & docker exec $name sh -c 'dd if=/dev/zero bs=1M count=30 2>/dev/null > /proc/1/fd/1' 2>&1
+    Assert-True ($LASTEXITCODE -eq 0) "exec write to /proc/1/fd/1 failed: $e"
+    $logBytes = Get-TestLogBytes $name
+    Assert-True ($logBytes -lt 1MB) "the container log holds $logBytes bytes (must stay under 1 MB)"
+    $insp = @(ConvertFrom-Json ((& docker inspect $name) -join "`n"))[0]
+    Assert-Passes (Get-ConfigBHostChecks -Inspect $insp -Workspace $ws -OutDir $out) '3e'
   } finally { Remove-TestContainer $name }
 }
 
