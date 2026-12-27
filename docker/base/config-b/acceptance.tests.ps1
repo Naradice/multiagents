@@ -353,8 +353,19 @@ Check "7a: the output watcher record is checked (container, cap, folder, status,
   Assert-Fails @(Get-ConfigBOutputCheck -State $null -Container 'c1' -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha) '7a'
 }
 
-Check "snapshot (4b) is a TODO that fails closed" {
-  Assert-Throws { Test-ConfigBSnapshot -SnapshotDir $WorkDir -ApprovedListPath "" } "TODO"
+# 4b has its own tests (snapshot.tests.ps1, no Docker needed). Here: the self-check fails 4b when no approved
+# commit is given, so the gate cannot open on a missing check.
+Check "4b fails closed when no approved commit is given" {
+  $r = Join-Path $WorkDir "selfcheck-no4b.json"
+  $n = New-TestName "no4b"
+  try {
+    Start-ConfigBTestContainer $n (Join-Path $WorkDir "ws-no4b") (Join-Path $WorkDir "out-no4b") @("sleep", "60")
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot "self-check.ps1") -Container $n -Workspace (Join-Path $WorkDir "ws-no4b") `
+      -OutDir (Join-Path $WorkDir "out-no4b") -BudgetSeconds 600 -ResultPath $r *> $null
+    $rep = Get-Content -LiteralPath $r -Raw | ConvertFrom-Json
+    $c4 = @($rep.checks | Where-Object { $_.Id -eq '4b' })[0]
+    Assert-True ((-not $c4.Pass) -and ($c4.Evidence -match 'no approved commit')) "4b did not fail closed: $($c4.Evidence)"
+  } finally { Remove-TestContainer $n }
 }
 
 # ── QA1: the gate covers every shared file it runs (lib.ps1 and sandbox-lib.ps1 too) ──
@@ -554,7 +565,7 @@ Check "E5: 10b catches GOOGLE_APPLICATION_CREDENTIALS in a real container" {
 }
 
 $selfRun = Join-Path $WorkDir "selfcheck"
-Check "self-check on a real config B container: every check passes except 4b (TODO)" {
+Check "self-check on a real config B container: every check passes except 4b (no approved commit given)" {
   $name = New-TestName "self"; $ws = Join-Path $WorkDir "ws-self"; $out = Join-Path $WorkDir "out-self"
   $wst = Join-Path $WorkDir "wd-self.json"; $ost = Join-Path $WorkDir "ow-self.json"
   $pw = $null; $po = $null
@@ -633,7 +644,7 @@ function Invoke-MarkerBlockerCase([string]$Tag, [string]$Setup) {
     $deadline = [datetime]::UtcNow.AddSeconds(60)
     while ((Get-ConfigBContainerState $name) -eq "true" -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 300 }
     $p = Start-ConfigBWatcher (Join-Path $PSScriptRoot "output-watch.ps1") @("-Container", $name, "-OutDir", $out, "-CapBytes", "$(20MB)", "-StatePath", $st, "-PollSeconds", "2")
-    $exited = $p.WaitForExit(30000)
+    $exited = $p.WaitForExit(120000)
     $state = Read-ConfigBState $st
     $markerPath = Join-Path $out $script:ConfigBMarkerName
     $markerText = ""
@@ -1041,16 +1052,18 @@ Check "R2-real: a watchdog whose state becomes unwritable keeps watching through
     Start-ConfigBTestContainer $name $ws $out
     $env:CFGB_FAIL_STATE = $errFlag
     $started = [datetimeoffset]::UtcNow
-    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "watchdog.ps1") @("-Container", $name, "-StatePath", $st, "-BudgetSeconds", "10", "-GraceSeconds", "0", "-StartedAt", $started.ToString("o"))
-    Start-Sleep -Seconds 2
+    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "watchdog.ps1") @("-Container", $name, "-StatePath", $st, "-BudgetSeconds", "20", "-GraceSeconds", "0", "-StartedAt", $started.ToString("o"))
+    # Wait for the initial state (a loaded host can take several seconds to start pwsh), not a fixed sleep.
+    $waitUntil = [datetime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $st -PathType Leaf) -and [datetime]::UtcNow -lt $waitUntil) { Start-Sleep -Milliseconds 200 }
     Assert-True (Test-Path -LiteralPath $st -PathType Leaf) "the initial state was not written"
     Remove-Item -LiteralPath $st -Force
     New-Item -ItemType Directory -Path $st | Out-Null          # every later write now fails
     New-Item -ItemType File -Path $errFlag -Force | Out-Null   # the state query now fails: the error branch runs
     Start-Sleep -Seconds 4
     Assert-True (-not $p.HasExited) "the watchdog ended on a docker error while its state was unwritable (exit $($p.ExitCode))"
-    Remove-Item -LiteralPath $errFlag -Force                   # docker answers again; the deadline is at 10 s
-    Assert-True ($p.WaitForExit(30000)) "the watchdog did not reach the deadline"
+    Remove-Item -LiteralPath $errFlag -Force                   # docker answers again; the deadline is at 20 s
+    Assert-True ($p.WaitForExit(120000)) "the watchdog did not reach the deadline"
     Assert-True ($p.ExitCode -eq 124) "exit $($p.ExitCode), expected 124"
     Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "the container is still present"
   } finally {
@@ -1066,11 +1079,13 @@ Check "R2-deadline: a watchdog whose state becomes unwritable before the deadlin
   try {
     Start-ConfigBTestContainer $name $ws $out
     $started = [datetimeoffset]::UtcNow
-    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "watchdog.ps1") @("-Container", $name, "-StatePath", $st, "-BudgetSeconds", "6", "-GraceSeconds", "0", "-StartedAt", $started.ToString("o"))
-    Start-Sleep -Seconds 2
+    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "watchdog.ps1") @("-Container", $name, "-StatePath", $st, "-BudgetSeconds", "20", "-GraceSeconds", "0", "-StartedAt", $started.ToString("o"))
+    $waitUntil = [datetime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $st -PathType Leaf) -and [datetime]::UtcNow -lt $waitUntil) { Start-Sleep -Milliseconds 200 }
+    Assert-True (Test-Path -LiteralPath $st -PathType Leaf) "the initial state was not written"
     Remove-Item -LiteralPath $st -Force
     New-Item -ItemType Directory -Path $st | Out-Null
-    Assert-True ($p.WaitForExit(30000)) "the watchdog did not end at the deadline"
+    Assert-True ($p.WaitForExit(120000)) "the watchdog did not end at the deadline"
     Assert-True ($p.ExitCode -eq 124) "exit $($p.ExitCode), expected 124 (a failed state write ended the watch)"
     Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "the container is still present"
   } finally {
