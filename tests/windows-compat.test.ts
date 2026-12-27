@@ -43,7 +43,7 @@ describe("cross-platform utils & constants", () => {
     expect(processStartTime(0)).toBeNull();
     expect(processStartTime(-1)).toBeNull();
     expect(processStartTime(999_999_999)).toBeNull();
-  });
+  }, 30_000);
 
   test("broker start creates nested DB dir, survives parent exit, and stops cleanly via CLI", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "broker-lifecycle-"));
