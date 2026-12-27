@@ -9,12 +9,16 @@ function Join-ProcessArgs([string[]]$Values) {
   return (@($Values | ForEach-Object { '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)\z', '$1$1') + '"' }) -join ' ')
 }
 
-# Runs one child process with a hard time limit and never throws. On a timeout the whole process tree is killed.
+# Runs one child process with a hard time limit and never throws. The limit is one monotonic clock for the process and for
+# reading its output; with no time left nothing is started. On a timeout the whole process tree is killed.
 # ExitCode is $null when the process timed out or could not start, so it never equals 0. A timeout says nothing about
 # what the docker daemon did with the request: callers must treat the result as unknown.
-function Invoke-Bounded([string]$File, [string[]]$ArgList, [int]$TimeoutSeconds) {
+function Invoke-Bounded([string]$File, [string[]]$ArgList, [double]$TimeoutSeconds) {
+  $clock = [System.Diagnostics.Stopwatch]::StartNew()
   $r = [pscustomobject]@{ ExitCode = $null; TimedOut = $false; Out = ""; Err = "" }
   $p = $null
+  if ($TimeoutSeconds -le 0) { $r.TimedOut = $true; $r.Err = "no time left; not started"; return $r }
+  $left = { [int][Math]::Max(0, $TimeoutSeconds * 1000 - $clock.ElapsedMilliseconds) }
   try {
     $psi = [System.Diagnostics.ProcessStartInfo]::new($File)
     $psi.UseShellExecute = $false
@@ -28,11 +32,12 @@ function Invoke-Bounded([string]$File, [string[]]$ArgList, [int]$TimeoutSeconds)
     $p.StandardInput.Close()
     $outTask = $p.StandardOutput.ReadToEndAsync()
     $errTask = $p.StandardError.ReadToEndAsync()
-    if ($p.WaitForExit($TimeoutSeconds * 1000)) { $r.ExitCode = $p.ExitCode }
-    else { $r.TimedOut = $true; try { $p.Kill($true) } catch { } }
-    # The pipes can outlive the process if something inherited them, so reading them is bounded too.
-    if ($outTask.Wait(5000)) { $r.Out = $outTask.Result }
-    if ($errTask.Wait(5000)) { $r.Err = $errTask.Result }
+    if (-not $p.WaitForExit((& $left))) { $r.TimedOut = $true; try { $p.Kill($true) } catch { } }
+    # The pipes can outlive the process if something inherited them, so reading them counts against the same limit.
+    # Output that did not arrive completely is a timeout too: a cut-off answer must not be read as an answer.
+    if ($outTask.Wait((& $left))) { $r.Out = $outTask.Result } else { $r.TimedOut = $true }
+    if ($errTask.Wait((& $left))) { $r.Err = $errTask.Result } else { $r.TimedOut = $true }
+    if (-not $r.TimedOut) { $r.ExitCode = $p.ExitCode }
     if ($r.TimedOut) { $r.Err = "no answer within $TimeoutSeconds s; $($r.Err)" }
   } catch {
     $r.Err = "$($r.Err) $($_.Exception.Message)"
@@ -41,7 +46,7 @@ function Invoke-Bounded([string]$File, [string[]]$ArgList, [int]$TimeoutSeconds)
 }
 
 # A docker call with a time limit. docker is resolved on PATH as PowerShell does (a docker.ps1 wrapper runs through pwsh).
-function Invoke-BoundedDocker([string[]]$ArgList, [int]$TimeoutSeconds = 30) {
+function Invoke-BoundedDocker([string[]]$ArgList, [double]$TimeoutSeconds = 30) {
   $cmd = @(Get-Command docker -CommandType Application, ExternalScript -ErrorAction SilentlyContinue)[0]
   if (-not $cmd) { return [pscustomobject]@{ ExitCode = $null; TimedOut = $false; Out = ""; Err = "docker is not on PATH" } }
   if ($cmd.CommandType -eq 'ExternalScript') { return Invoke-Bounded "pwsh" (@("-NoProfile", "-File", $cmd.Source) + $ArgList) $TimeoutSeconds }

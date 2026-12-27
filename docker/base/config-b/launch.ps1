@@ -43,7 +43,7 @@ $ErrorActionPreference = "Stop"
 
 # Time limits of the launcher's own steps (not of the workload: that is the budget).
 $RunTimeoutSeconds = 120        # docker run
-$TeardownTimeoutSeconds = 120   # all stop / rm / state-query attempts of one teardown together
+$TeardownTimeoutSeconds = 120   # all stop / rm / state-query attempts of one teardown together (each call gets what is left)
 $StepTimeoutSeconds = 1800      # snapshot copy, self-check, snapshot re-check (each reads the whole snapshot)
 $OverallSlackSeconds = 60       # after the watchdog's own deadline, before the launcher takes over
 
@@ -125,25 +125,38 @@ function Get-ExitText($Result) {
 # Success only when a state query shows it missing (QA3); a call that timed out proves nothing. Never called with an
 # unverified ID. The caller writes the ID to run.json first, so it survives whatever happens here.
 function Remove-OwnedContainer([string]$Id) {
-  $r = [pscustomobject]@{ gone = $false; attempts = 0; stop = $null; rm = $null; last_state = $null }
-  $until = (Get-ConfigBNowUtc).AddSeconds($TeardownTimeoutSeconds)
-  while ($r.attempts -lt 5 -and (Get-ConfigBNowUtc) -lt $until) {
+  $r = [pscustomobject]@{ gone = $false; attempts = 0; stop = $null; rm = $null; last_state = $null; seconds = 0 }
+  # [double] below: with an int argument PowerShell picks the int overload and rounds the seconds.
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $left = { [Math]::Max([double]0, $TeardownTimeoutSeconds - $clock.Elapsed.TotalSeconds) }
+  $call = { param($a) Invoke-BoundedDocker $a ([Math]::Min([double]30, (& $left))) }
+  while ($r.attempts -lt 5 -and (& $left) -gt 0) {
     $r.attempts++
-    $r.stop = Get-ExitText (Invoke-BoundedDocker @("stop", "-t", "$($script:ConfigBStopTimeoutSeconds)", $Id))
-    $r.rm = Get-ExitText (Invoke-BoundedDocker @("rm", $Id))
-    $q = Invoke-BoundedDocker @("inspect", "-f", "{{.State.Running}}", $Id)
+    $r.stop = Get-ExitText (& $call @("stop", "-t", "$($script:ConfigBStopTimeoutSeconds)", $Id))
+    $r.rm = Get-ExitText (& $call @("rm", $Id))
+    $q = & $call @("inspect", "-f", "{{.State.Running}}", $Id)
     $r.last_state = if ($null -eq $q.ExitCode) { "unknown ($(Get-ExitText $q))" }
       else { ConvertTo-ConfigBContainerState -ExitCode $q.ExitCode -Text "$($q.Out)$($q.Err)" }
+    $r.seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 1)
     if (Test-ConfigBGone $r.last_state) { $r.gone = $true; return $r }
-    Start-Sleep -Seconds 2
+    Start-Sleep -Milliseconds ([int](1000 * [Math]::Min([double]2, (& $left))))
   }
   return $r
 }
-function Format-Teardown($T) { return "gone=$($T.gone) attempts=$($T.attempts) stop=($($T.stop)) rm=($($T.rm)) last_state=$($T.last_state)" }
+function Format-Teardown($T) { return "gone=$($T.gone) attempts=$($T.attempts) stop=($($T.stop)) rm=($($T.rm)) last_state=$($T.last_state) seconds=$($T.seconds)" }
 
 # Runs one of this folder's scripts as a child process, bounded.
-function Invoke-ChildScript([string]$Script, [string[]]$ArgList) {
-  return Invoke-Bounded "pwsh" (@("-NoProfile", "-File", (Join-Path $PSScriptRoot $Script)) + $ArgList) $StepTimeoutSeconds
+function Invoke-ChildScript([string]$Script, [string[]]$ArgList, [double]$TimeoutSeconds = $StepTimeoutSeconds) {
+  return Invoke-Bounded "pwsh" (@("-NoProfile", "-File", (Join-Path $PSScriptRoot $Script)) + $ArgList) $TimeoutSeconds
+}
+
+# The launcher's own deadline, once the container exists. Past it the run stops here and the workload is not started.
+function Get-DeadlineSeconds { return ($deadline - (Get-ConfigBNowUtc)).TotalSeconds }
+function Assert-BeforeDeadline([string]$Step, [bool]$Reached = $false) {
+  if ($Reached -or (Get-DeadlineSeconds) -le 0) {
+    $script:Record.outcome = "launcher_deadline"
+    throw "the launcher's own deadline passed during: $Step; the workload was not started"
+  }
 }
 
 # A watcher's last state for the record. An unreadable file must not prevent the final record.
@@ -151,7 +164,7 @@ function Read-FinalState([string]$Path) { try { return Read-ConfigBState $Path }
 
 # Waits until a watcher has written status "watching" and is still running (R1: readiness is liveness too).
 function Wait-WatcherReady($Proc, [string]$StatePath) {
-  for ($i = 0; $i -lt 150; $i++) {
+  for ($i = 0; $i -lt 150 -and (Get-DeadlineSeconds) -gt 0; $i++) {
     if ($Proc.HasExited) { return $false }
     $s = Read-ConfigBState $StatePath
     if ((Get-Prop $s 'status') -ceq 'watching') { return (-not $Proc.HasExited) }
@@ -295,18 +308,24 @@ try {
   # ── 5. Watchdog: deadline counts from the container's own start (design §1.2) ──
   $wd = Start-WatcherProcess "watchdog.ps1" @("-Container", $owned, "-StatePath", $wdState, "-BudgetSeconds", "$BudgetSeconds",
     "-GraceSeconds", "$($script:ConfigBGraceSeconds)", "-StartedAt", "$startedRaw") (Join-Path $script:RunFull "watchdog")
-  if (-not (Wait-WatcherReady $wd $wdState)) { $script:Record.outcome = "watchdog_not_ready"; throw "watchdog not ready" }
+  $ready = Wait-WatcherReady $wd $wdState
+  Assert-BeforeDeadline "watchdog start"
+  if (-not $ready) { $script:Record.outcome = "watchdog_not_ready"; throw "watchdog not ready" }
 
   # ── 6. Output watcher ──
   $ow = Start-WatcherProcess "output-watch.ps1" @("-Container", $owned, "-OutDir", $out, "-CapBytes", "$($script:ConfigBOutputCapBytes)",
     "-StatePath", $owState) (Join-Path $script:RunFull "output-watch")
-  if (-not (Wait-WatcherReady $ow $owState)) { $script:Record.outcome = "output_watch_not_ready"; throw "output watcher not ready" }
+  $ready = Wait-WatcherReady $ow $owState
+  Assert-BeforeDeadline "output watcher start"
+  if (-not $ready) { $script:Record.outcome = "output_watch_not_ready"; throw "output watcher not ready" }
 
   # ── 7. Self-check, then liveness again (R1): any failure means the workload does not run ──
+  $scLimit = [Math]::Min([double]$StepTimeoutSeconds, (Get-DeadlineSeconds))
   $sc = Invoke-ChildScript "self-check.ps1" @("-Container", $owned, "-Workspace", $snap, "-OutDir", $out,
     "-BudgetSeconds", "$BudgetSeconds", "-WatchdogStatePath", $wdState, "-OutputWatchStatePath", $owState,
-    "-RepoDir", $RepoDir, "-ApprovedCommit", $ApprovedCommit, "-AllowedFolder", $AllowedFolder, "-ResultPath", $scResult)
+    "-RepoDir", $RepoDir, "-ApprovedCommit", $ApprovedCommit, "-AllowedFolder", $AllowedFolder, "-ResultPath", $scResult) $scLimit
   $script:Record.steps += "self-check $(Get-ExitText $sc)"
+  Assert-BeforeDeadline "self-check" ($sc.TimedOut -and $scLimit -lt $StepTimeoutSeconds)
   if ($sc.ExitCode -ne 0) { $script:Record.outcome = "self_check_failed"; throw "self-check failed" }
   if (-not (Test-WatchersAlive)) { $script:Record.outcome = "watcher_died_before_workload"; throw "a watcher is not running before the workload" }
 
@@ -322,9 +341,11 @@ try {
     if ((Get-ConfigBNowUtc) -ge $deadline) { $deadlineHit = $true; break }
     Start-Sleep -Milliseconds 500
   }
+  # Also at completion: a workload that ended after the deadline is not an ok run.
+  if (-not $watcherDied -and (Get-DeadlineSeconds) -le 0) { $deadlineHit = $true }
   if ($watcherDied -or $deadlineHit) {
     $script:Record.steps += if ($watcherDied) { "a watcher exited while the workload was running (wd=$($wd.HasExited) ow=$($ow.HasExited))" }
-      else { "the launcher's own deadline passed while both watchers were still running" }
+      else { "the launcher's own deadline passed before the workload was seen to finish" }
     $teardown = Remove-OwnedContainer $owned
     $script:Record.steps += "teardown during the workload $(Format-Teardown $teardown)"
   }

@@ -15,6 +15,7 @@
     hang-run                `docker run` creates ours, then never answers        (R1/QA3-d)
     hang-run-ps             the same, and the label lookup never answers         (R1/QA3-d)
     hang-after-exec         from the workload exec on, stop, rm and state queries never answer (watchers alive but stuck)
+    slow-self-check         self-check is delayed past the launcher's deadline, watchers stuck meanwhile (R1/QA3-f)
     exec-tamper             appends to a snapshot file during the workload        (R3: detection)
     exec-readonly           makes run.json read-only during the workload          (R5)
   Modes that act on the workload only do so for the workload's own exec (its command line contains workload.log).
@@ -24,7 +25,7 @@
 param(
   [Parameter(Mandatory)][string]$GatePath,
   [Parameter(Mandatory)][string]$WorkDir,
-  [ValidateSet('all', 'gate', 'run', 'watcher', 'owner', 'hang-run', 'hang-exec')][string]$Group = 'all'
+  [ValidateSet('all', 'gate', 'run', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check')][string]$Group = 'all'
 )
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
@@ -84,6 +85,11 @@ if (`$mode -eq 'hang-after-exec') {
   `$flag = Join-Path `$env:CFGB_SHIM_RUNDIR 'exec-started.flag'
   if (`$isWorkload) { Set-Content -LiteralPath `$flag -Value 'x' }
   elseif ((Test-Path -LiteralPath `$flag) -and `$cmd -in @('stop', 'rm', 'inspect')) { Start-Sleep -Seconds 3600 }
+}
+if (`$mode -eq 'slow-self-check') {
+  # The watchers run this shim in their own process, so their command line tells them apart from the launcher's calls.
+  if ([Environment]::CommandLine -match '(watchdog|output-watch)\.ps1') { Start-Sleep -Seconds 165 }
+  elseif ([Environment]::CommandLine -match 'self-check\.ps1' -and `$cmd -eq 'info') { Start-Sleep -Seconds 140 }
 }
 if (`$mode -match 'kill-wd' -and `$isWorkload) {
   `$st = Get-Content -LiteralPath (Join-Path `$env:CFGB_SHIM_RUNDIR 'watchdog.json') -Raw | ConvertFrom-Json
@@ -335,7 +341,7 @@ Remove-TestContainer $name
 
 if (Test-Group 'hang-exec') {
 # Both watchers stay alive but stuck in a hung state query: only the launcher's own deadline can end the run.
-# Bound: budget 45 + grace 60 + slack 60 from the container start, then the teardown limit 120 (+ one call), then 15 for the exec.
+# Bound: budget 45 + grace 60 + slack 60 from the container start, then the teardown limit 120, then 15 for the exec.
 $run = Get-RunFolder "hang-after-exec"; $name = "${prefix}hx"
 $r = Invoke-Launch -Name $name -RunDir $run -Workload "sleep 900" -Mode "hang-after-exec" -Budget 45
 $rec = Read-Record $run
@@ -344,7 +350,22 @@ Add-Result "HG4" ($r.Code -ne 0 -and $rec.outcome -ceq "teardown_unconfirmed" -a
   "stop, rm and state queries never answer, watchers alive but stuck: outcome=$($rec.outcome), exit $($r.Code), $([int]$r.Seconds) s"
 Add-Result "HG4-id" ($rec.container_id -match '\A[0-9a-f]{64}\z' -and $state -ceq "running" -and "$($rec.steps)" -match 'own deadline passed' -and "$($rec.steps)" -match 'stop=\(timeout\)') `
   "container ID kept in run.json, timeouts recorded as timeouts, no stop claimed (real state: $state)"
+# R1/QA3-e: the measured teardown time, not only the whole run. 5 s of tolerance is for starting and killing processes.
+$tdSec = if ("$($rec.steps)" -match 'teardown during the workload .*?seconds=([0-9.]+)') { [double]$Matches[1] } else { -1 }
+Add-Result "HG4-td" ($tdSec -gt 0 -and $tdSec -le 125) "with every call hanging, one teardown keeps its 120 s limit: $tdSec s"
 Remove-TestContainer $name
+Stop-RecordedWatchers $run
+}
+
+if (Test-Group 'hang-check') {
+# ── R1/QA3-f: the self-check would succeed only after the launcher's deadline (budget 1 + grace 60 + slack 60) while both
+# watchers are stuck. The fast workload must not be started. ──
+$run = Get-RunFolder "slow-self-check"; $name = "${prefix}sc"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "slow-self-check" -Budget 1
+$rec = Read-Record $run
+$started = Test-Path (Join-Path $run "workload-exec.out.log")   # created when the launcher starts the workload process
+Add-Result "HG5" ($r.Code -ne 0 -and $rec.outcome -ceq "launcher_deadline" -and -not $started -and $rec.teardown_confirmed -eq $true -and ($null -eq (Get-ContainerState $name))) `
+  "self-check delayed past the deadline, watchers stuck, fast workload: outcome=$($rec.outcome), workload process started=$started, container removed, exit $($r.Code), $([int]$r.Seconds) s"
 Stop-RecordedWatchers $run
 }
 
