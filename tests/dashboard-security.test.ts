@@ -44,9 +44,11 @@ describe("dashboard/security unit checks", () => {
     expect(isAllowedLoopbackHost("")).toBe(false);
   });
 
-  test("isAllowedOrigin blocks cross-origin and non-http schemes", () => {
+  test("isAllowedOrigin allows an absent Origin and any loopback Origin port, blocks other origins and schemes", () => {
     expect(isAllowedOrigin(null)).toBe(true);
     expect(isAllowedOrigin("http://127.0.0.1:7990")).toBe(true);
+    // Port is not checked: the Host guard pins the dashboard port, and the token guard covers the rest.
+    expect(isAllowedOrigin("http://127.0.0.1:9999")).toBe(true);
     expect(isAllowedOrigin("http://localhost:7990")).toBe(true);
     expect(isAllowedOrigin("https://evil.example")).toBe(false);
     expect(isAllowedOrigin("http://192.168.1.50:7990")).toBe(false);
