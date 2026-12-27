@@ -18,7 +18,8 @@ p dns_rc "$?"
 # 2b / 2c: no CLI credentials, no credential-like files
 if [ -e /home/agent/.claude/.credentials.json ]; then p cred_absent no; else p cred_absent yes; fi
 p auth_dir_entries "$(ls -A /home/agent/.claude 2>/dev/null | wc -l | tr -d ' ')"
-p cred_candidates "$(find /workspace /home/agent /out -maxdepth 3 \( -name '.credentials*' -o -name '.env' -o -name '*token*' \) 2>/dev/null | wc -l | tr -d ' ')"
+# 2c: case-insensitive names (CREDENTIALS.json counts), and no depth limit (a file at any depth counts).
+p cred_candidates "$(find /workspace /home/agent /out \( -iname '.credentials*' -o -iname '.env' -o -iname '*token*' \) 2>/dev/null | wc -l | tr -d ' ')"
 
 # 3b: /workspace is read-only (write must fail); it can still be listed
 ( : > /workspace/.cfgb_probe_w ) >/dev/null 2>&1

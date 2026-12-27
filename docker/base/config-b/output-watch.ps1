@@ -25,6 +25,9 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "lib.ps1")
 
+# One absolute form of each path for every later use (PowerShell's location, not .NET's process directory).
+$OutDir = Get-ConfigBFullPath $OutDir
+$StatePath = Get-ConfigBFullPath $StatePath
 if ($CapBytes -le 0) { throw "No output cap: refusing to watch without a positive cap (design §2)." }
 if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) { throw "Output folder '$OutDir' does not exist." }
 
@@ -57,7 +60,7 @@ $lastSave = Get-ConfigBNowUtc
 while ($true) {
   $bytes = Measure-OutBytes
   $cstate = Get-ConfigBContainerState $Container
-  if ($cstate -ne "true" -and $cstate -ne "error") {
+  if ($cstate -cne "true" -and $cstate -cne "error") {
     # The container is gone: measure once more, after it stopped, before deciding it exited normally.
     $bytes = [Math]::Max($bytes, (Measure-OutBytes))
   }
@@ -88,7 +91,7 @@ while ($true) {
     exit 3
   }
 
-  if ($cstate -eq "true" -or $cstate -eq "error") {
+  if ($cstate -ceq "true" -or $cstate -ceq "error") {
     if (((Get-ConfigBNowUtc) - $lastSave).TotalSeconds -ge 10) {
       Save-OutWatchState
       $lastSave = Get-ConfigBNowUtc

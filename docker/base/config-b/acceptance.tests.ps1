@@ -225,7 +225,21 @@ $hostCases = @(
   @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.PSObject.Properties.Remove('Privileged') } },
   @{ Id = '9a'; Mutate = { param($f) $f.Config.User = 'root' } },
   @{ Id = '10a'; Mutate = { param($f) $f.Config.Env += 'ANTHROPIC_API_KEY=x' } },
-  @{ Id = '10a'; Mutate = { param($f) $f.Config.Env += 'GOOGLE_APPLICATION_CREDENTIALS=/x.json' } }
+  @{ Id = '10a'; Mutate = { param($f) $f.Config.Env += 'GOOGLE_APPLICATION_CREDENTIALS=/x.json' } },
+  # QA round 4: case-sensitive names and values (Linux side), exact-case tmpfs keys, anchors (\z), fail-closed fields.
+  @{ Id = '1a'; Mutate = { param($f) $f.HostConfig.NetworkMode = 'NONE' } },
+  @{ Id = '3a'; Mutate = { param($f) $f.Mounts[0].Destination = '/WORKSPACE' } },
+  @{ Id = '3c'; Mutate = { param($f) $f.Mounts[1].Destination = '/OUT' } },
+  @{ Id = '3a'; Mutate = { param($f) $f.Mounts[0].PSObject.Properties.Remove('RW') } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/TMP' = 'rw,size=256m,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777'; '/HOME/AGENT' = 'rw,size=64m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777'; '/home/agent' = "rw,size=64m,mode=1777`n" } } },
+  @{ Id = '9a'; Mutate = { param($f) $f.Config.User = 'AGENT' } },
+  @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.CapDrop = @('all') } },
+  @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.SecurityOpt = @('NO-NEW-PRIVILEGES:TRUE') } },
+  @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.SecurityOpt = @("no-new-privileges:true`n") } },
+  @{ Id = '2a'; Mutate = { param($f) $f.PSObject.Properties.Remove('Mounts') } },
+  @{ Id = '10a'; Mutate = { param($f) $f.Config.PSObject.Properties.Remove('Env') } }
 )
 Check "host checks: each row fails when its value is wrong (the control is what catches it)" {
   foreach ($case in $hostCases) {
@@ -267,6 +281,12 @@ $probeCases = @(
   @{ Id = '8b'; Key = 'nonewprivs'; Value = '0' }
   @{ Id = '9b'; Key = 'uid'; Value = '0' }
   @{ Id = '10b'; Key = 'env_secret_count'; Value = '1' }
+  # QA round 4: exact-case values; integer exit codes and uid (00 is root); ASCII digits only.
+  @{ Id = '2b'; Key = 'cred_absent'; Value = 'YES' }
+  @{ Id = '9b'; Key = 'uid'; Value = '00' }
+  @{ Id = '1d'; Key = 'dns_rc'; Value = '00' }
+  @{ Id = '3b'; Key = 'ws_write_rc'; Value = "$([char]0x0662)" }
+  @{ Id = '9b'; Key = 'uid'; Value = "1`n" }
 )
 Check "probe: each row fails when its value is wrong" {
   foreach ($case in $probeCases) {
@@ -512,7 +532,7 @@ Check "E7: a real config B container has a read-only root filesystem (probe 3b p
     Start-ConfigBTestContainer $name $ws $out
     $probe = Invoke-ConfigBProbe -Container $name
     $rc = Get-ConfigBProbeValue $probe.Values 'rootfs_write_rc'
-    Assert-True (($rc -match '^\d+$') -and ($rc -ne '0')) "a write to /opt/sandbox-base succeeded (rootfs_write_rc=$rc)"
+    Assert-True (($rc -cmatch '^[0-9]+\z') -and ($rc -ne '0')) "a write to /opt/sandbox-base succeeded (rootfs_write_rc=$rc)"
     Assert-Passes (Get-ConfigBProbeChecks -P $probe.Values) '3b'
   } finally { Remove-TestContainer $name }
 }
@@ -657,9 +677,12 @@ Check "R3: a read during a state replacement waits for the new content (no null 
   $path = Join-Path $WorkDir "r3.json"; $tmp = "$path.tmp"
   Remove-Item -LiteralPath $path, $tmp -Force -ErrorAction SilentlyContinue
   Set-Content -LiteralPath $tmp -Value '{"a":7}' -Encoding UTF8
-  $job = Start-Process -FilePath "pwsh" -ArgumentList @("-NoProfile", "-Command", "Start-Sleep -Milliseconds 700; [System.IO.File]::Move('$tmp', '$path', `$true)") -PassThru -WindowStyle Hidden
+  # An in-process thread job, not a new pwsh: a new process can take longer than the reader's 2.5 s wait to start,
+  # which made the reader give up and return $null. The replacement itself still happens 700 ms into the read.
+  $job = Start-ThreadJob -ScriptBlock { param($from, $to) Start-Sleep -Milliseconds 700; [System.IO.File]::Move($from, $to, $true) } -ArgumentList $tmp, $path
   $r = Read-ConfigBState $path
-  $job.WaitForExit(10000) | Out-Null
+  $job | Wait-Job -Timeout 10 | Out-Null
+  Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
   Assert-True ($null -ne $r) "null read while the replacement was in flight"
   Assert-True ($r.a -eq 7) "wrong content: $($r | ConvertTo-Json -Compress)"
 }
@@ -778,6 +801,100 @@ Check "T5: 3d/8a evidence and the upper-case hash case (6a/7a need lower-case he
   Assert-Fails @(Get-ConfigBWatchdogCheck -State $s -Container 'c1' -ScriptSha256 $wdSha -LibSha256 $libSha -SandboxLibSha256 $sblSha -ProcessAlive $true) '6a'
   $c = Copy-Obj $owGood; $c.script_sha256 = $owSha.ToUpper()
   Assert-Fails @(Get-ConfigBOutputCheck -State $c -Container 'c1' -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha) '7a'
+}
+
+# ── Fourth QA round ──
+
+# T6: drive-relative (C:name) and root-relative (\name) paths resolve as PowerShell resolves them; an empty path is refused.
+Check "T6: drive-relative and root-relative paths resolve from PowerShell's location; an empty path is refused" {
+  $dirA = Join-Path $WorkDir "t6-procdir"; $dirB = Join-Path $WorkDir "t6-psloc"
+  New-Item -ItemType Directory -Path $dirA, $dirB -Force | Out-Null
+  $oldNet = [Environment]::CurrentDirectory; $oldLoc = (Get-Location).ProviderPath
+  try {
+    [Environment]::CurrentDirectory = $dirA
+    Set-Location -LiteralPath $dirB
+    Assert-True ((Get-ConfigBFullPath 'C:x.json') -ceq (Join-Path $dirB 'x.json')) "drive-relative C:x.json -> $(Get-ConfigBFullPath 'C:x.json')"
+    Assert-True ((Get-ConfigBFullPath 'rel.json') -ceq (Join-Path $dirB 'rel.json')) "relative -> $(Get-ConfigBFullPath 'rel.json')"
+    Set-Location -LiteralPath 'D:\'
+    Assert-True ((Get-ConfigBFullPath '\root-rel.json') -ceq 'D:\root-rel.json') "root-relative on D: -> $(Get-ConfigBFullPath '\root-rel.json')"
+    Assert-True ((Get-ConfigBFullPath 'C:x.json') -ceq (Join-Path $dirB 'x.json')) "drive-relative C: must use C:'s own location while D: is current"
+    Assert-Throws { Get-ConfigBFullPath '' } 'empty path'
+    Assert-Throws { Get-ConfigBFullPath '   ' } 'empty path'
+  } finally {
+    Set-Location -LiteralPath $oldLoc
+    [Environment]::CurrentDirectory = $oldNet
+  }
+}
+
+# T7: a state path that is a directory is refused before anything is written (no .tmp left in the parent).
+Check "T7: a state path that is a directory is refused, and no .tmp is left in its parent" {
+  $dir = Join-Path $WorkDir "t7-dir"; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  Assert-Throws { Write-ConfigBState $dir @{ a = 1 } } 'is a directory'
+  Assert-True (-not (Test-Path -LiteralPath "$dir.tmp")) "a .tmp was left next to the directory"
+}
+
+# T8: the gate's existence test and its read use the same file (a drive-relative path is not split between two folders).
+Check "T8: Assert-ConfigBGate reads the gate at the path it tests (drive-relative, process directory elsewhere)" {
+  $dirA = Join-Path $WorkDir "t8-procdir"; $dirB = Join-Path $WorkDir "t8-psloc"
+  New-Item -ItemType Directory -Path $dirA, $dirB -Force | Out-Null
+  Write-ConfigBState (Join-Path $dirB 'gate.json') @{ accept_6b = @{ passed = $false }; accept_7b = @{ passed = $false } }
+  Write-ConfigBState (Join-Path $dirA 'gate.json') @{ accept_6b = @{ passed = $true }; accept_7b = @{ passed = $true } }
+  $oldNet = [Environment]::CurrentDirectory; $oldLoc = (Get-Location).ProviderPath
+  try {
+    [Environment]::CurrentDirectory = $dirA
+    Set-Location -LiteralPath $dirB
+    $msg = ""
+    try { Assert-ConfigBGate -GatePath 'C:gate.json' | Out-Null } catch { $msg = $_.Exception.Message }
+    Assert-True ($msg -match '6b \(deadline stop\) has not passed') "gate read from the wrong folder: '$msg'"
+  } finally {
+    Set-Location -LiteralPath $oldLoc
+    [Environment]::CurrentDirectory = $oldNet
+  }
+}
+
+# T9: a partial inspect (fields missing) fails every row it cannot see, and throws nothing.
+Check "T9: a partial inspect fails every row it cannot see, and throws nothing" {
+  $p = [pscustomobject]@{ HostConfig = [pscustomobject]@{ NetworkMode = 'none' } }
+  $r = Get-ConfigBHostChecks -Inspect $p -Workspace $ws0 -OutDir $out0
+  foreach ($id in @('2a', '3a', '3c', '3d', '5a', '5b', '5c', '8a', '9a', '10a')) { Assert-Fails $r $id }
+}
+
+# T10: exact-case state checks, and anchors that refuse a trailing newline.
+Check "T10: state checks are exact-case; a trailing newline is refused in hashes, tmpfs options and digit counts" {
+  $s = Copy-Obj $wdGood
+  Assert-Fails @(Get-ConfigBWatchdogCheck -State $s -Container 'C1' -ScriptSha256 $wdSha -LibSha256 $libSha -SandboxLibSha256 $sblSha -ProcessAlive $true) '6a'
+  $s2 = Copy-Obj $wdGood; $s2.status = 'WATCHING'
+  Assert-Fails @(Get-ConfigBWatchdogCheck -State $s2 -Container 'c1' -ScriptSha256 $wdSha -LibSha256 $libSha -SandboxLibSha256 $sblSha -ProcessAlive $true) '6a'
+  Assert-True (-not (Test-ConfigBHexHash (('a' * 64) + "`n"))) "a hash with a trailing newline was accepted"
+  Assert-True (-not (Test-ConfigBDigits "5`n")) "a digit count with a trailing newline was accepted"
+  Assert-True (-not (Test-ConfigBTmpfsOption ("rw,size=256m,nosuid,nosuid" + "`n") '256m')) "a repeated key with a trailing newline was accepted"
+  Assert-True (-not (Test-ConfigBTmpfsOption ("rw,size=256m" + "`n") '256m')) "a size with a trailing newline was accepted"
+}
+
+# T11: probe keys are case-sensitive, and Get-Prop reads exact names only.
+Check "T11: probe keys and Get-Prop are case-sensitive" {
+  $p = ConvertFrom-ConfigBProbe @("DNS_RC=1", "CPU_MAX=x")
+  Assert-True (-not $p.ContainsKey('dns_rc')) "an upper-case probe key was read as lower-case"
+  Assert-Fails (Get-ConfigBProbeChecks -P $p) '1d'
+  Assert-True ($null -eq (Get-Prop ([pscustomobject]@{ Tmp = 1 }) 'tmp')) "Get-Prop matched a name in another case"
+}
+
+# T12: real containers. docker accepts an upper-case mount point and an upper-case tmpfs path; the host checks must fail both.
+Check "T12-real: a container mounting the workspace at /WORKSPACE and tmpfs at /TMP fails 3a and 3d" {
+  $name = New-TestName "t12"; $ws = Join-Path $WorkDir "ws-t12"; $out = Join-Path $WorkDir "out-t12"
+  try {
+    New-Item -ItemType Directory -Path $ws, $out -Force | Out-Null
+    $a = New-ConfigBRunArgs -Name $name -WorkspaceDir $ws -OutDir $out -Command @("sleep", "600")
+    $a = @($a | ForEach-Object {
+      if ($_ -eq "$($ws):/workspace:ro") { "$($ws):/WORKSPACE:ro" }
+      elseif ($_ -eq '/tmp:rw,size=256m,mode=1777') { '/TMP:rw,size=256m,mode=1777' }
+      else { $_ } })
+    $o = & docker @a 2>&1; Assert-True ($LASTEXITCODE -eq 0) "run: $o"
+    $insp = @(ConvertFrom-Json ((& docker inspect $name) -join "`n"))[0]
+    $r = Get-ConfigBHostChecks -Inspect $insp -Workspace $ws -OutDir $out
+    Assert-Fails $r '3a'
+    Assert-Fails $r '3d'
+  } finally { Remove-TestContainer $name }
 }
 
 # ══════════════ Verdict and gate record ══════════════

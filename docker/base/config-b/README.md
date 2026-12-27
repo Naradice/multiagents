@@ -70,6 +70,22 @@ mutants are caught. The gate file location is not decided.
 4. Low items: `ReadonlyRootfs` must be a real boolean `true` (a string `"true"` fails); 8a's evidence names `Privileged`;
    6a/7a compare hashes with `-ceq` (an upper-case hash fails) (T5).
 
+## Fourth QA round (head 5e8fdcf) and the sweep
+
+1. Paths (required 1): `Get-ConfigBFullPath` uses `IsPathFullyQualified`. Drive-relative `C:name` resolves from drive C's
+   PowerShell location, root-relative `\name` from the current drive's root, and an empty path is refused. `Write-ConfigBState`
+   refuses a directory before writing anything. `Assert-ConfigBGate` makes every path absolute once. Tests T6, T7, T8.
+2. Case (required 2): container-side names are compared exactly. `Get-Prop` reads exact names only (`-ceq`), `Destination`,
+   `NetworkMode`, `User` use `-ceq`, tmpfs names and `CapDrop` use `-ccontains`, `SecurityOpt` uses `-cmatch`. Probe values use `-ceq`
+   and probe keys are ordinal. Tests T11, T12-real. Two comparisons stay case-insensitive on purpose: host paths (Windows) and the
+   `*_auth` volume name and the 10a secret names (any case is refused).
+3. Anchors (required 3): every regex uses `\z` (not `$`), and probe digit checks accept ASCII digits only (`[0-9]{1,9}`). Test T10.
+4. Low: 6a's evidence uses `-ceq` for `lib_ok`. Missing fields are read with `Get-Prop` in the host checks.
+5. Sweep (same three classes, plus fail-open): `RW` must be a real boolean (a missing RW was passing 3a); 2a and 10a fail when
+   `Mounts` or `Env` is absent; `uid` and exit codes compare as integers (`00` is root); probe 2c uses `-iname` and no depth limit;
+   watchers normalize their paths and compare state strings with `-ceq`; the self-check compares ids with `-cnotcontains`.
+6. Test change: the replacement in R3 runs as a thread job, not a new pwsh process (the new process could start after the reader's 2.5 s wait).
+
 ## Open (not implemented, by instruction)
 
 - Budget source and manifest field (6c checks only that the given budget is positive and matches the watchdog record).

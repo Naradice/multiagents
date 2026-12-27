@@ -42,14 +42,14 @@ Write-ConfigBState $StatePath $state
 
 while ($true) {
   $running = Get-ConfigBContainerState $Container
-  if ($running -eq "error") {
+  if ($running -ceq "error") {
     # docker is unreachable or failing: no decision is made on this poll.
     $state.last_docker_error_utc = (Get-ConfigBNowUtc).ToString("o")
     Write-ConfigBState $StatePath $state
     Start-Sleep -Seconds $PollSeconds
     continue
   }
-  if ($running -ne "true") {
+  if ($running -cne "true") {
     $state.status = "exited"
     $state.ended_utc = (Get-ConfigBNowUtc).ToString("o")
     Write-ConfigBState $StatePath $state

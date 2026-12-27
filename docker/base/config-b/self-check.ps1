@@ -65,7 +65,7 @@ try {
 
 # Verdict
 $present = @($checks | ForEach-Object { $_.Id })
-$missing = @($expectedIds | Where-Object { $present -notcontains $_ })
+$missing = @($expectedIds | Where-Object { $present -cnotcontains $_ })
 $failed = @($checks | Where-Object { -not $_.Pass })
 foreach ($c in $checks) {
   $mark = if ($c.Pass) { "ok  " } else { "FAIL" }

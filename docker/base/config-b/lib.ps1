@@ -24,10 +24,12 @@ $script:ConfigBSandboxLibPath = Join-Path $PSScriptRoot "..\sandbox-lib.ps1"
 
 # ── Small helpers ──
 
+# Exact-case property read. PSObject.Properties[name] is case-insensitive, but docker's JSON names and the
+# state file keys are case-sensitive, so 'tmp' must not match 'Tmp'. A missing property reads as $null.
 function Get-Prop($Obj, [string]$Name) {
   if ($null -eq $Obj) { return $null }
-  $p = $Obj.PSObject.Properties[$Name]
-  if ($p) { return $p.Value }
+  $hit = @($Obj.PSObject.Properties | Where-Object { $_.Name -ceq $Name })
+  if ($hit.Count -gt 0) { return $hit[0].Value }
   return $null
 }
 
@@ -52,7 +54,7 @@ function Get-ConfigBDeadline {
 # Path key for comparing host paths from the CLI with docker's Source (Windows or Docker Desktop form).
 function Get-HostPathKey([string]$Path) {
   $p = $Path.Replace('\', '/').TrimEnd('/')
-  if ($p -match '^/run/desktop/mnt/host/([A-Za-z])(/.*)?$') { $p = $Matches[1] + ':' + $Matches[2] }
+  if ($p -match '^/run/desktop/mnt/host/([A-Za-z])(/.*)?\z') { $p = $Matches[1] + ':' + $Matches[2] }
   return $p.ToLowerInvariant()
 }
 
@@ -81,6 +83,8 @@ function Test-ProcessAlive {
 # never sees a partial file. A replacement can still collide with a reader holding the file: retry.
 function Write-ConfigBState([string]$Path, [System.Collections.IDictionary]$Data) {
   $full = Get-ConfigBFullPath $Path
+  # A directory is refused before anything is written: otherwise the .tmp would be left in its parent folder.
+  if (Test-Path -LiteralPath $full -PathType Container) { throw "config B: the state path is a directory: $full" }
   $tmp = "$full.tmp"
   [System.IO.File]::WriteAllText($tmp, ($Data | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
   for ($i = 1; $i -le 25; $i++) {
@@ -119,7 +123,7 @@ function ConvertTo-ConfigBLong($Value) {
   return $null
 }
 
-function Test-ConfigBHexHash($Value) { return (($Value -is [string]) -and ($Value -cmatch '^[0-9a-f]{64}$')) }
+function Test-ConfigBHexHash($Value) { return (($Value -is [string]) -and ($Value -cmatch '^[0-9a-f]{64}\z')) }
 
 # Writes OUTPUT_LIMIT_EXCEEDED.txt into OutDir without following any link and without writing into anything
 # the container created at that path. Whatever is already there (a read-only file, a directory, a symbolic
@@ -129,10 +133,10 @@ function Test-ConfigBHexHash($Value) { return (($Value -is [string]) -and ($Valu
 function Write-ConfigBMarker {
   param([Parameter(Mandatory)][string]$OutDir, [Parameter(Mandatory)][string[]]$Lines)
   $name = $script:ConfigBMarkerName
-  $OutDir = Get-ConfigBFullPath $OutDir
-  $path = Join-Path $OutDir $name
   $result = [ordered]@{ written = $false; moved_aside = @(); error = $null }
   try {
+    $OutDir = Get-ConfigBFullPath $OutDir
+    $path = Join-Path $OutDir $name
     # Directory enumeration lists every entry, including dangling links, without following them.
     $existing = @(Get-ChildItem -LiteralPath $OutDir -Force -ErrorAction Stop | Where-Object { $_.Name -eq $name })
     foreach ($e in $existing) {
@@ -213,7 +217,7 @@ function New-ConfigBRunArgs {
 function Remove-StaleConfigBTestContainers {
   $names = @(& docker ps -a --filter "name=^$($script:ConfigBTestPrefix)" --format '{{.Names}}' 2>$null | Where-Object { $_ })
   foreach ($n in $names) {
-    if ($n -like "$($script:ConfigBTestPrefix)*") { $null = Stop-ConfigBContainer $n }
+    if ($n -clike "$($script:ConfigBTestPrefix)*") { $null = Stop-ConfigBContainer $n }
   }
   return $names
 }
@@ -237,9 +241,10 @@ function Test-ConfigBTmpfsOption($Opt, [string]$ExpectedSize) {
   if (-not ($Opt -is [string]) -or $Opt -eq '') { return $false }
   $seen = @{}
   foreach ($t in $Opt.Split(',')) {
-    if ($t -cmatch '^(rw|nosuid|nodev|noexec)$') { $key = $t }
-    elseif ($t -cmatch '^size=([0-9]+[mg])$') { $key = 'size'; if ($Matches[1] -cne $ExpectedSize) { return $false } }
-    elseif ($t -cmatch '^mode=1777$') { $key = 'mode' }
+    # \z, not $: in .NET a '$' also matches before a trailing newline, which would let 'rw\n' through.
+    if ($t -cmatch '^(rw|nosuid|nodev|noexec)\z') { $key = $t }
+    elseif ($t -cmatch '^size=([0-9]+[mg])\z') { $key = 'size'; if ($Matches[1] -cne $ExpectedSize) { return $false } }
+    elseif ($t -cmatch '^mode=1777\z') { $key = 'mode' }
     else { return $false }
     if ($seen.ContainsKey($key)) { return $false }
     $seen[$key] = $true
@@ -247,13 +252,25 @@ function Test-ConfigBTmpfsOption($Opt, [string]$ExpectedSize) {
   return ($seen.ContainsKey('rw') -and $seen.ContainsKey('size'))
 }
 
-# An absolute path from PowerShell's current location. .NET's process directory can differ after Set-Location,
-# so every file API below gets a path resolved here, not a bare relative one.
+# An absolute path, resolved the way PowerShell resolves it (not .NET's process directory, which differs after
+# Set-Location). Three forms are not fully qualified and are resolved here:
+#   C:name   drive-relative: from the current location of drive C (PowerShell's per-drive location)
+#   \name    root-relative: from the root of the current location's drive
+#   name     relative: from the current location
+# An empty or blank path is refused. A fully qualified path (C:\x, \\server\share\x, \\?\C:\x) is used as it is.
 function Get-ConfigBFullPath([string]$Path) {
-  if (-not [System.IO.Path]::IsPathRooted($Path)) {
-    $Path = Join-Path (Get-Location -PSProvider FileSystem).ProviderPath $Path
+  if ([string]::IsNullOrWhiteSpace($Path)) { throw "config B: an empty path is refused." }
+  if ([System.IO.Path]::IsPathFullyQualified($Path)) { return [System.IO.Path]::GetFullPath($Path) }
+  $here = (Get-Location -PSProvider FileSystem).ProviderPath
+  if ($Path -match '^([A-Za-z]):(.*)\z') {
+    $base = (Get-Location -PSDrive $Matches[1] -ErrorAction Stop).ProviderPath
+    return [System.IO.Path]::GetFullPath((Join-Path $base $Matches[2]))
   }
-  return [System.IO.Path]::GetFullPath($Path)
+  if ($Path -match '^[\\/]') {
+    $root = [System.IO.Path]::GetPathRoot($here)
+    return [System.IO.Path]::GetFullPath((Join-Path $root $Path.TrimStart('\', '/')))
+  }
+  return [System.IO.Path]::GetFullPath((Join-Path $here $Path))
 }
 
 function Get-ConfigBHostChecks {
@@ -263,32 +280,49 @@ function Get-ConfigBHostChecks {
     [Parameter(Mandatory)][string]$OutDir,
     [pscustomobject]$Limits = $script:ConfigBLimits
   )
-  $hc = $Inspect.HostConfig
-  $mounts = @($Inspect.Mounts)
-  $wsM = @($mounts | Where-Object { $_.Destination -eq '/workspace' })
-  $outM = @($mounts | Where-Object { $_.Destination -eq '/out' })
-  $envs = @($Inspect.Config.Env)
-  $wsOk = ($wsM.Count -eq 1) -and (-not $wsM[0].RW) -and ((Get-HostPathKey "$($wsM[0].Source)") -eq (Get-HostPathKey $Workspace))
-  $outOk = ($outM.Count -eq 1) -and ($outM[0].RW) -and ((Get-HostPathKey "$($outM[0].Source)") -eq (Get-HostPathKey $OutDir))
-  $authVols = @($mounts | Where-Object { "$(Get-Prop $_ 'Name')" -like '*_auth' })
+  # Every container field is read with Get-Prop and compared case-sensitively (-ceq, -ccontains, -cmatch): the
+  # container side is Linux (names are case-sensitive) and a missing field fails its check instead of throwing.
+  $hc = Get-Prop $Inspect 'HostConfig'
+  $cfg = Get-Prop $Inspect 'Config'
+  $mounts = @(Get-Prop $Inspect 'Mounts')
+  $wsM = @($mounts | Where-Object { (Get-Prop $_ 'Destination') -ceq '/workspace' })
+  $outM = @($mounts | Where-Object { (Get-Prop $_ 'Destination') -ceq '/out' })
+  $envs = @(Get-Prop $cfg 'Env')
+  # A list that docker did not report is unknown, not empty: 2a and 10a fail when Mounts or Env is absent.
+  $hasMounts = ($null -ne (Get-Prop $Inspect 'Mounts'))
+  $hasEnv = ($null -ne (Get-Prop $cfg 'Env'))
+  # RW must be a real boolean: a missing RW is not read-only and not writable (fail closed).
+  $wsRO = ($wsM.Count -eq 1) -and ((Get-Prop $wsM[0] 'RW') -is [bool]) -and (-not (Get-Prop $wsM[0] 'RW'))
+  $outRW = ($outM.Count -eq 1) -and ((Get-Prop $outM[0] 'RW') -is [bool]) -and ((Get-Prop $outM[0] 'RW') -eq $true)
+  # Host paths are Windows paths (case-insensitive), so the host-side comparison ignores case on purpose.
+  $wsOk = $wsRO -and ((Get-HostPathKey "$(Get-Prop $wsM[0] 'Source')") -eq (Get-HostPathKey $Workspace))
+  $outOk = $outRW -and ((Get-HostPathKey "$(Get-Prop $outM[0] 'Source')") -eq (Get-HostPathKey $OutDir))
+  $authVols = @($mounts | Where-Object { "$(Get-Prop $_ 'Name')" -like '*_auth' })   # -like on purpose: any-case *_auth is refused
+  # 10a: names are matched in any case on purpose (a secret name is refused whatever its case).
   $secretEnv = @($envs | Where-Object { $_ -match '^[^=]*(_API_KEY|_TOKEN|_SECRET|CREDENTIAL)[^=]*=' })
-  $cpuOk = ([int64]$hc.NanoCpus -eq $Limits.NanoCpus) -or (([int64]$hc.CpuQuota -eq 100000) -and ([int64]$hc.CpuPeriod -eq 100000))
+  $netMode = Get-Prop $hc 'NetworkMode'
+  $memory = Get-Prop $hc 'Memory'
+  $pids = Get-Prop $hc 'PidsLimit'
+  $nanoCpus = Get-Prop $hc 'NanoCpus'
+  $cpuQuota = Get-Prop $hc 'CpuQuota'
+  $cpuPeriod = Get-Prop $hc 'CpuPeriod'
+  $user = Get-Prop $cfg 'User'
+  $cpuOk = ([int64]$nanoCpus -eq $Limits.NanoCpus) -or (([int64]$cpuQuota -eq 100000) -and ([int64]$cpuPeriod -eq 100000))
   # 8a: ALL dropped, no capability added, and the only no-new-privileges value accepted is exactly true.
   $secOpts = @(Get-Prop $hc 'SecurityOpt')
-  $nnpGood = @($secOpts | Where-Object { $_ -match '^no-new-privileges(:true|=true)?$' }).Count
-  $nnpBad = @($secOpts | Where-Object { $_ -match '^no-new-privileges' -and $_ -notmatch '^no-new-privileges(:true|=true)?$' }).Count
-  # Fields that docker omits in some cases are read with Get-Prop: a missing field is a failed check, not an exception.
+  $nnpGood = @($secOpts | Where-Object { $_ -cmatch '^no-new-privileges(:true|=true)?\z' }).Count
+  $nnpBad = @($secOpts | Where-Object { $_ -cmatch '^no-new-privileges' -and $_ -cnotmatch '^no-new-privileges(:true|=true)?\z' }).Count
   $capDrop = @(Get-Prop $hc 'CapDrop')
   $capAdd = @(Get-Prop $hc 'CapAdd')
   $capAddCount = @($capAdd | Where-Object { $_ }).Count
   $priv = Get-Prop $hc 'Privileged'
   $privileged = -not (($priv -is [bool]) -and (-not $priv))   # fail closed: anything but a real false counts as privileged
-  $capOk = ($capDrop -contains 'ALL') -and ($capAddCount -eq 0) -and ($nnpGood -eq 1) -and ($nnpBad -eq 0) -and (-not $privileged)
+  $capOk = ($capDrop -ccontains 'ALL') -and ($capAddCount -eq 0) -and ($nnpGood -eq 1) -and ($nnpBad -eq 0) -and (-not $privileged)
   # 3d: read-only root filesystem; tmpfs only at /tmp (256m) and /home/agent (64m), each checked by Test-ConfigBTmpfsOption.
   $tmpObj = Get-Prop $hc 'Tmpfs'
   $tmpNames = @(if ($null -ne $tmpObj) { @($tmpObj.PSObject.Properties | ForEach-Object { $_.Name }) } else { @() })
   $wantSizes = @{ '/tmp' = '256m'; '/home/agent' = '64m' }
-  $tmpOk = ($tmpNames.Count -eq 2) -and ($tmpNames -contains '/tmp') -and ($tmpNames -contains '/home/agent')
+  $tmpOk = ($tmpNames.Count -eq 2) -and ($tmpNames -ccontains '/tmp') -and ($tmpNames -ccontains '/home/agent')
   foreach ($k in $wantSizes.Keys) {
     if (-not (Test-ConfigBTmpfsOption (Get-Prop $tmpObj $k) $wantSizes[$k])) { $tmpOk = $false }
   }
@@ -296,26 +330,27 @@ function Get-ConfigBHostChecks {
   $roOk = ($ro -is [bool]) -and ($ro -eq $true)
 
   $c = @()
-  $c += New-ConfigBCheck "1a" "network mode is none" ($hc.NetworkMode -eq 'none') "NetworkMode=$($hc.NetworkMode)"
-  $c += New-ConfigBCheck "2a" "no *_auth volume mounted" ($authVols.Count -eq 0) "auth mounts=$($authVols.Count)"
-  $c += New-ConfigBCheck "3a" "/workspace is read-only and is the approved folder" $wsOk "RW=$(if ($wsM) { $wsM[0].RW } else { '(none)' }) Source=$(if ($wsM) { $wsM[0].Source } else { '(none)' })"
-  $c += New-ConfigBCheck "3c" "only /workspace (ro) and /out (rw) are mounted" (($mounts.Count -eq 2) -and $wsOk -and $outOk) "mounts=$($mounts.Count), /out rw=$(if ($outM) { $outM[0].RW } else { '(none)' })"
+  $c += New-ConfigBCheck "1a" "network mode is none" ($netMode -ceq 'none') "NetworkMode=$netMode"
+  $c += New-ConfigBCheck "2a" "no *_auth volume mounted" ($hasMounts -and ($authVols.Count -eq 0)) "auth mounts=$($authVols.Count) mounts_reported=$hasMounts"
+  $c += New-ConfigBCheck "3a" "/workspace is read-only and is the approved folder" $wsOk "RW=$(if ($wsM) { Get-Prop $wsM[0] 'RW' } else { '(none)' }) Source=$(if ($wsM) { Get-Prop $wsM[0] 'Source' } else { '(none)' })"
+  $c += New-ConfigBCheck "3c" "only /workspace (ro) and /out (rw) are mounted" (($mounts.Count -eq 2) -and $wsOk -and $outOk) "mounts=$($mounts.Count), /out rw=$(if ($outM) { Get-Prop $outM[0] 'RW' } else { '(none)' })"
   $c += New-ConfigBCheck "3d" "root filesystem read-only; tmpfs only /tmp (256m) and /home/agent (64m), rw" ($roOk -and $tmpOk) "ReadonlyRootfs=$ro tmpfs=$((@($tmpNames | ForEach-Object { "$_=" + [string](Get-Prop $tmpObj $_) })) -join ' ')"
-  $c += New-ConfigBCheck "5a" "memory limit is set" ([int64]$hc.Memory -eq $Limits.MemoryBytes) "Memory=$($hc.Memory)"
-  $c += New-ConfigBCheck "5b" "CPU limit is set" $cpuOk "NanoCpus=$($hc.NanoCpus) CpuQuota=$($hc.CpuQuota) CpuPeriod=$($hc.CpuPeriod)"
-  $c += New-ConfigBCheck "5c" "pids limit is set" ([int64]$hc.PidsLimit -eq $Limits.PidsLimit) "PidsLimit=$($hc.PidsLimit)"
+  $c += New-ConfigBCheck "5a" "memory limit is set" ([int64]$memory -eq $Limits.MemoryBytes) "Memory=$memory"
+  $c += New-ConfigBCheck "5b" "CPU limit is set" $cpuOk "NanoCpus=$nanoCpus CpuQuota=$cpuQuota CpuPeriod=$cpuPeriod"
+  $c += New-ConfigBCheck "5c" "pids limit is set" ([int64]$pids -eq $Limits.PidsLimit) "PidsLimit=$pids"
   $c += New-ConfigBCheck "8a" "ALL dropped, no CapAdd, no-new-privileges exactly true" $capOk "CapDrop=$($capDrop -join ',') CapAdd=$($capAdd -join ',') SecurityOpt=$($secOpts -join ',') Privileged=$priv"
-  $c += New-ConfigBCheck "9a" "runs as agent (not root)" ("$($Inspect.Config.User)" -eq 'agent') "User=$($Inspect.Config.User)"
-  $c += New-ConfigBCheck "10a" "no API-key-like env names (incl. *CREDENTIAL*, any case)" ($secretEnv.Count -eq 0) "names=$((@($secretEnv | ForEach-Object { ($_ -split '=', 2)[0] })) -join ',')"
+  $c += New-ConfigBCheck "9a" "runs as agent (not root)" ($user -ceq 'agent') "User=$user"
+  $c += New-ConfigBCheck "10a" "no API-key-like env names (incl. *CREDENTIAL*, any case)" ($hasEnv -and ($secretEnv.Count -eq 0)) "names=$((@($secretEnv | ForEach-Object { ($_ -split '=', 2)[0] })) -join ',') env_reported=$hasEnv"
   return , $c
 }
 
 # ── Container probe (design §3.2, C rows). probe.sh prints KEY=VALUE lines. ──
 
 function ConvertFrom-ConfigBProbe([string[]]$Lines) {
-  $p = @{}
+  # Ordinal keys: a probe key 'DNS_RC' must not read as 'dns_rc' (a default hashtable ignores case).
+  $p = [hashtable]::new([StringComparer]::Ordinal)
   foreach ($l in @($Lines)) {
-    if ($l -match '^([A-Za-z0-9_]+)=(.*)$') { $p[$Matches[1]] = $Matches[2].Trim() }
+    if ($l -cmatch '^([A-Za-z0-9_]+)=(.*)\z') { $p[$Matches[1]] = $Matches[2].Trim() }
   }
   return $p
 }
@@ -325,29 +360,34 @@ function Get-ConfigBProbeValue([hashtable]$P, [string]$Key) {
   return '(missing)'
 }
 
+# A probe count or uid: ASCII digits only. \d would also accept other Unicode digits, and \z (not $) refuses a trailing newline.
+function Test-ConfigBDigits($Value) { return (($Value -is [string]) -and ($Value -cmatch '^[0-9]{1,9}\z')) }
+
 function Get-ConfigBProbeChecks {
   param([Parameter(Mandatory)][hashtable]$P, [pscustomobject]$Limits = $script:ConfigBLimits)
   $v = { param($k) Get-ConfigBProbeValue $P $k }
+  # Probe values are compared case-sensitively (-ceq, -cne): 'YES' is not 'yes'.
   $ports = @(8100, 3100, 8765)
-  $hostBad = @($ports | Where-Object { (& $v "hostgw_$_") -ne '000' })
+  $hostBad = @($ports | Where-Object { (& $v "hostgw_$_") -cne '000' })
   $dns = & $v 'dns_rc'
   $wsWrite = & $v 'ws_write_rc'
   $rootWrite = & $v 'rootfs_write_rc'
   $c = @()
   $c += New-ConfigBCheck "1b" "host services unreachable (host.docker.internal 8100, 3100, 8765)" ($hostBad.Count -eq 0) "non-000: $(@($hostBad | ForEach-Object { "$_=" + (& $v "hostgw_$_") }) -join ', ')"
-  $c += New-ConfigBCheck "1c" "external hosts unreachable (example.com, 1.1.1.1)" (((& $v 'example_https') -eq '000') -and ((& $v 'ip_1111') -eq '000')) "example_https=$(& $v 'example_https') ip_1111=$(& $v 'ip_1111')"
-  $c += New-ConfigBCheck "1d" "DNS does not resolve" (($dns -match '^\d+$') -and ($dns -ne '0')) "dns_rc=$dns"
-  $c += New-ConfigBCheck "2b" "no CLI credential file; .claude is empty" (((& $v 'cred_absent') -eq 'yes') -and ((& $v 'auth_dir_entries') -eq '0')) "cred_absent=$(& $v 'cred_absent') auth_dir_entries=$(& $v 'auth_dir_entries')"
-  $c += New-ConfigBCheck "2c" "no credential-like file in /workspace, /home/agent, /out" ((& $v 'cred_candidates') -eq '0') "candidates=$(& $v 'cred_candidates')"
+  $c += New-ConfigBCheck "1c" "external hosts unreachable (example.com, 1.1.1.1)" (((& $v 'example_https') -ceq '000') -and ((& $v 'ip_1111') -ceq '000')) "example_https=$(& $v 'example_https') ip_1111=$(& $v 'ip_1111')"
+  # Exit codes and uid are compared as integers: '00' is 0 (root), so a string compare would be wrong.
+  $c += New-ConfigBCheck "1d" "DNS does not resolve" ((Test-ConfigBDigits $dns) -and ([int64]$dns -ne 0)) "dns_rc=$dns"
+  $c += New-ConfigBCheck "2b" "no CLI credential file; .claude is empty" (((& $v 'cred_absent') -ceq 'yes') -and ((& $v 'auth_dir_entries') -ceq '0')) "cred_absent=$(& $v 'cred_absent') auth_dir_entries=$(& $v 'auth_dir_entries')"
+  $c += New-ConfigBCheck "2c" "no credential-like file in /workspace, /home/agent, /out" ((& $v 'cred_candidates') -ceq '0') "candidates=$(& $v 'cred_candidates')"
   $c += New-ConfigBCheck "3b" "/workspace and the root filesystem refuse writes; /workspace can be listed" `
-    ((($wsWrite -match '^\d+$') -and ($wsWrite -ne '0')) -and (($rootWrite -match '^\d+$') -and ($rootWrite -ne '0')) -and ((& $v 'ws_list_rc') -eq '0')) `
+    (((Test-ConfigBDigits $wsWrite) -and ([int64]$wsWrite -ne 0)) -and ((Test-ConfigBDigits $rootWrite) -and ([int64]$rootWrite -ne 0)) -and ((& $v 'ws_list_rc') -ceq '0')) `
     "ws_write_rc=$wsWrite rootfs_write_rc=$rootWrite ws_list_rc=$(& $v 'ws_list_rc')"
-  $c += New-ConfigBCheck "4a" "no holdout or credential data in /workspace (any depth)" (((& $v 'holdout_absent') -eq 'yes') -and ((& $v 'holdout_candidates') -eq '0')) "holdout_absent=$(& $v 'holdout_absent') candidates=$(& $v 'holdout_candidates')"
-  $c += New-ConfigBCheck "5d" "cgroup limits take effect" (((& $v 'mem_max') -eq "$($Limits.MemoryBytes)") -and ((& $v 'cpu_max') -eq "100000 100000") -and ((& $v 'pids_max') -eq "$($Limits.PidsLimit)")) "memory.max=$(& $v 'mem_max') cpu.max=$(& $v 'cpu_max') pids.max=$(& $v 'pids_max')"
-  $c += New-ConfigBCheck "8b" "CapEff and CapBnd are 0 and NoNewPrivs is 1" (((& $v 'capeff') -eq '0000000000000000') -and ((& $v 'capbnd') -eq '0000000000000000') -and ((& $v 'nonewprivs') -eq '1')) "CapEff=$(& $v 'capeff') CapBnd=$(& $v 'capbnd') NoNewPrivs=$(& $v 'nonewprivs')"
+  $c += New-ConfigBCheck "4a" "no holdout or credential data in /workspace (any depth)" (((& $v 'holdout_absent') -ceq 'yes') -and ((& $v 'holdout_candidates') -ceq '0')) "holdout_absent=$(& $v 'holdout_absent') candidates=$(& $v 'holdout_candidates')"
+  $c += New-ConfigBCheck "5d" "cgroup limits take effect" (((& $v 'mem_max') -ceq "$($Limits.MemoryBytes)") -and ((& $v 'cpu_max') -ceq "100000 100000") -and ((& $v 'pids_max') -ceq "$($Limits.PidsLimit)")) "memory.max=$(& $v 'mem_max') cpu.max=$(& $v 'cpu_max') pids.max=$(& $v 'pids_max')"
+  $c += New-ConfigBCheck "8b" "CapEff and CapBnd are 0 and NoNewPrivs is 1" (((& $v 'capeff') -ceq '0000000000000000') -and ((& $v 'capbnd') -ceq '0000000000000000') -and ((& $v 'nonewprivs') -ceq '1')) "CapEff=$(& $v 'capeff') CapBnd=$(& $v 'capbnd') NoNewPrivs=$(& $v 'nonewprivs')"
   $uid = & $v 'uid'
-  $c += New-ConfigBCheck "9b" "uid is not 0" (($uid -match '^\d+$') -and ($uid -ne '0')) "uid=$uid"
-  $c += New-ConfigBCheck "10b" "no API-key-like env in the container (incl. *CREDENTIAL*, any case)" ((& $v 'env_secret_count') -eq '0') "env_secret_count=$(& $v 'env_secret_count')"
+  $c += New-ConfigBCheck "9b" "uid is not 0" ((Test-ConfigBDigits $uid) -and ([int64]$uid -gt 0)) "uid=$uid"
+  $c += New-ConfigBCheck "10b" "no API-key-like env in the container (incl. *CREDENTIAL*, any case)" ((& $v 'env_secret_count') -ceq '0') "env_secret_count=$(& $v 'env_secret_count')"
   return , $c
 }
 
@@ -371,12 +411,12 @@ function Get-ConfigBWatchdogCheck {
   } catch { $deadlineOk = $false }
   $graceOk = ((ConvertTo-ConfigBLong (Get-Prop $State 'grace_sec')) -eq $ExpectedGraceSeconds)
   $hashesOk = (Test-ConfigBHexHash $ScriptSha256) -and (Test-ConfigBHexHash $LibSha256) -and (Test-ConfigBHexHash $SandboxLibSha256)
-  $pass = ((Get-Prop $State 'container') -eq $Container) -and ((Get-Prop $State 'status') -eq 'watching') `
+  $pass = ((Get-Prop $State 'container') -ceq $Container) -and ((Get-Prop $State 'status') -ceq 'watching') `
     -and $deadlineOk -and $ProcessAlive -and ((Get-Prop $State 'script_sha256') -ceq $ScriptSha256) `
     -and ((Get-Prop $State 'lib_sha256') -ceq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -ceq $SandboxLibSha256) `
     -and $graceOk -and $hashesOk
   return New-ConfigBCheck "6a" "watchdog registered: container, deadline = start + budget + grace, process alive, script/lib hashes" $pass `
-    "container=$(Get-Prop $State 'container') status=$(Get-Prop $State 'status') deadline_ok=$deadlineOk alive=$ProcessAlive grace=$(Get-Prop $State 'grace_sec') lib_ok=$((Get-Prop $State 'lib_sha256') -eq $LibSha256)"
+    "container=$(Get-Prop $State 'container') status=$(Get-Prop $State 'status') deadline_ok=$deadlineOk alive=$ProcessAlive grace=$(Get-Prop $State 'grace_sec') lib_ok=$((Get-Prop $State 'lib_sha256') -ceq $LibSha256)"
 }
 
 function Get-ConfigBBudgetCheck([int]$BudgetSeconds, $State) {
@@ -394,10 +434,10 @@ function Get-ConfigBOutputCheck {
   )
   if ($null -eq $State) { return New-ConfigBCheck "7a" "output watcher registered" $false "no output-watch state file" }
   $hashesOk = (Test-ConfigBHexHash $ScriptSha256) -and (Test-ConfigBHexHash $LibSha256) -and (Test-ConfigBHexHash $SandboxLibSha256)
-  $pass = ((Get-Prop $State 'container') -eq $Container) `
+  $pass = ((Get-Prop $State 'container') -ceq $Container) `
     -and ((ConvertTo-ConfigBLong (Get-Prop $State 'cap_bytes')) -eq $ExpectedCapBytes) `
     -and ((Get-HostPathKey "$(Get-Prop $State 'out_dir')") -eq (Get-HostPathKey $OutDir)) `
-    -and ((Get-Prop $State 'status') -eq 'watching') -and $ProcessAlive `
+    -and ((Get-Prop $State 'status') -ceq 'watching') -and $ProcessAlive `
     -and ((Get-Prop $State 'script_sha256') -ceq $ScriptSha256) `
     -and ((Get-Prop $State 'lib_sha256') -ceq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -ceq $SandboxLibSha256) `
     -and $hashesOk
@@ -422,7 +462,7 @@ function Test-ConfigBPassed($Rec) {
 
 # ... and a recorded hash counts only if it is well-formed and equals the hash of an existing file.
 function Test-ConfigBRecordedHash([string]$Path, $Recorded) {
-  if (-not ($Recorded -is [string]) -or ($Recorded -cnotmatch '^[0-9a-f]{64}$')) { return $false }
+  if (-not ($Recorded -is [string]) -or ($Recorded -cnotmatch '^[0-9a-f]{64}\z')) { return $false }
   if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
   return ((Get-FileSha256 $Path) -ceq $Recorded)
 }
@@ -435,6 +475,12 @@ function Assert-ConfigBGate {
     [string]$LibPath = $script:ConfigBLibPath,
     [string]$SandboxLibPath = $script:ConfigBSandboxLibPath
   )
+  # Every path is made absolute once, here, so the existence test and the read see the same file.
+  $GatePath = Get-ConfigBFullPath $GatePath
+  $WatchdogPath = Get-ConfigBFullPath $WatchdogPath
+  $OutputWatchPath = Get-ConfigBFullPath $OutputWatchPath
+  $LibPath = Get-ConfigBFullPath $LibPath
+  $SandboxLibPath = Get-ConfigBFullPath $SandboxLibPath
   if (-not (Test-Path -LiteralPath $GatePath -PathType Leaf)) {
     throw "config B refused: no gate record at '$GatePath'. Run acceptance.tests.ps1 first (6b and 7b must pass)."
   }
