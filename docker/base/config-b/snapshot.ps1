@@ -124,6 +124,22 @@ function Get-SnapshotExtendedPath([string]$FullPath) {
   return '\\?\' + $FullPath
 }
 
+# Refuses a path if it or any ancestor up to the drive root is a reparse point (symlink, junction, mount point).
+# Used before writing or trusting a folder: a junction can point the write outside the folder we own (R3, R4).
+function Assert-NoReparseChain([string]$Path) {
+  $cur = Get-SnapshotFullPath $Path
+  while ($cur) {
+    if (Test-Path -LiteralPath $cur) {
+      if ([IO.File]::GetAttributes($cur) -band [IO.FileAttributes]::ReparsePoint) {
+        throw "reparse point (symlink, junction or mount point) in path: '$cur'"
+      }
+    }
+    $parent = [IO.Path]::GetDirectoryName($cur)
+    if (-not $parent -or $parent -ceq $cur) { break }
+    $cur = $parent
+  }
+}
+
 # Runs git with the read-only flags and returns the raw stdout bytes (no text conversion, so the blob bytes
 # are exact). Replace objects are off, every GIT_* variable is removed from the environment (GIT_DIR,
 # GIT_OBJECT_DIRECTORY, GIT_REPLACE_REF_BASE, GIT_CONFIG_* and the rest), and git never prompts.
