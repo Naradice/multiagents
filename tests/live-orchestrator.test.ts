@@ -7,6 +7,7 @@
  */
 
 import { test, expect, describe, beforeAll, afterAll } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,7 +17,7 @@ import { restoreCodexConfig } from "./helpers/codex-config.ts";
 const LIVE = process.env.MULTIAGENTS_LIVE_TESTS === "1";
 const BROKER_PORT = 17908;
 const BROKER_URL = `http://127.0.0.1:${BROKER_PORT}`;
-const ORCHESTRATOR = new URL("../orchestrator/orchestrator-server.ts", import.meta.url).pathname;
+const ORCHESTRATOR = fileURLToPath(new URL("../orchestrator/orchestrator-server.ts", import.meta.url));
 const CODEX_CONFIG = path.join(os.homedir(), ".codex", "config.toml");
 const GLOBAL_CONFIGS = [CODEX_CONFIG, path.join(os.homedir(), ".gemini", "settings.json")];
 const TMP_PREFIX = "live-orchestrator-";
@@ -52,7 +53,7 @@ beforeAll(async () => {
   if (!LIVE) return;
   for (const file of GLOBAL_CONFIGS) backups.set(file, fs.existsSync(file) ? fs.readFileSync(file, "utf-8") : null);
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), TMP_PREFIX));
-  const brokerPath = new URL("../broker.ts", import.meta.url).pathname;
+  const brokerPath = fileURLToPath(new URL("../broker.ts", import.meta.url));
   brokerProc = Bun.spawn(["bun", brokerPath], {
     env: { ...process.env, MULTIAGENTS_PORT: String(BROKER_PORT), MULTIAGENTS_DB: path.join(tmpDir, "peers.db") },
     stdout: "ignore", stderr: "ignore",

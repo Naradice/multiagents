@@ -11,6 +11,7 @@
  */
 
 import { test, expect, describe, beforeAll, afterAll } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -41,7 +42,7 @@ async function waitFor<T>(probe: () => Promise<T | null | undefined | false>, ti
 
 beforeAll(async () => {
   if (!LIVE) return;
-  const brokerPath = new URL("../broker.ts", import.meta.url).pathname;
+  const brokerPath = fileURLToPath(new URL("../broker.ts", import.meta.url));
   brokerProc = Bun.spawn(["bun", brokerPath], {
     env: { ...process.env, MULTIAGENTS_PORT: String(BROKER_PORT), MULTIAGENTS_DB: `/tmp/multiagents-live-${Date.now()}.db` },
     stdout: "pipe", stderr: "pipe",

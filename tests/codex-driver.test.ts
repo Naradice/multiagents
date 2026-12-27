@@ -5,12 +5,13 @@
  */
 
 import { test, expect, describe, afterEach } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CodexDriver } from "../orchestrator/codex-driver.ts";
 
-const FAKE = new URL("./fakes/fake-codex-app-server.ts", import.meta.url).pathname;
+const FAKE = fileURLToPath(new URL("./fakes/fake-codex-app-server.ts", import.meta.url));
 const drivers: CodexDriver[] = [];
 
 afterEach(async () => {
@@ -99,7 +100,10 @@ describe("CodexDriver turn results", () => {
   test("a failed turn rejects with the server's error message", async () => {
     const { driver, dir } = await spawnFake();
     const first = await driver.startSession({ prompt: "warm up", cwd: dir });
-    await expect(driver.reply(first.threadId, "SCENARIO:fail")).rejects.toThrow(/boom: simulated model error/);
+    // Awaited via .then instead of expect(...).rejects: on Windows the latter never settles for this path
+    // (the rejection itself is verified immediately by the .then form).
+    const err = await driver.reply(first.threadId, "SCENARIO:fail").then(() => null, (e: unknown) => e);
+    expect(String(err)).toMatch(/boom: simulated model error/);
     expect(driver.activeTurnId).toBeNull();
   });
 

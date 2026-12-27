@@ -7,6 +7,7 @@
  */
 
 import { test, expect, beforeAll, afterAll, afterEach, describe } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,7 +19,7 @@ import { AntigravityAdapter } from "../adapters/antigravity-adapter.ts";
 
 const BROKER_PORT = 17902;
 const BROKER_URL = `http://127.0.0.1:${BROKER_PORT}`;
-const SERVER_TS = new URL("../server.ts", import.meta.url).pathname;
+const SERVER_TS = fileURLToPath(new URL("../server.ts", import.meta.url));
 let brokerProc: import("bun").Subprocess | null = null;
 let counter = 0;
 const dummies: import("bun").Subprocess[] = [];
@@ -42,7 +43,7 @@ async function post(path: string, body: unknown): Promise<any> {
 }
 
 beforeAll(async () => {
-  const brokerPath = new URL("../broker.ts", import.meta.url).pathname;
+  const brokerPath = fileURLToPath(new URL("../broker.ts", import.meta.url));
   brokerProc = Bun.spawn(["bun", brokerPath], {
     env: { ...process.env, MULTIAGENTS_PORT: String(BROKER_PORT), MULTIAGENTS_DB: `/tmp/multiagents-adapter-${Date.now()}.db` },
     stdout: "pipe",
@@ -192,7 +193,10 @@ describe("antigravity under an orchestrator driver", () => {
     expect(next.text).not.toContain("arrived mid-turn");
   }, 30_000);
 
-  test("a host that does not pass its environment on is matched to its slot through its slot file", async () => {
+  // Windows: the test drives the host through Git Bash `sh`, and a bun child started that way has a
+  // process.ppid that is not the shell's winpid (checked: sh winpid 75420, child ppid 56696), so the
+  // slot-file lookup by parent pid cannot be exercised through it. Runs on Linux/macOS.
+  test.skipIf(process.platform === "win32")("a host that does not pass its environment on is matched to its slot through its slot file", async () => {
     const sessionId = uid("s");
     const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "adapter-slotfile-"));
     await post("/sessions/create", { id: sessionId, name: "adapter", project_dir: projectDir });

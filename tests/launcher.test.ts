@@ -4,6 +4,7 @@
 // ============================================================================
 
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -752,7 +753,7 @@ describe("ensureMcpConfigs — antigravity", () => {
   });
 
   test("a launch that cannot record its session on the slot does not leave the agy process behind", async () => {
-    const FAKE_AGY = new URL("./fakes/fake-agy.ts", import.meta.url).pathname;
+    const FAKE_AGY = fileURLToPath(new URL("./fakes/fake-agy.ts", import.meta.url));
     const logPath = path.join(tmpDir, "agy.log");
     const previous = { command: process.env.MULTIAGENTS_ANTIGRAVITY_COMMAND, log: process.env.FAKE_AGY_LOG };
     process.env.MULTIAGENTS_ANTIGRAVITY_COMMAND = `bun ${FAKE_AGY}`;
@@ -778,7 +779,7 @@ describe("ensureMcpConfigs — antigravity", () => {
   });
 
   test("a first turn that finishes during a slow slot update still reaches the monitor", async () => {
-    const FAKE_AGY = new URL("./fakes/fake-agy.ts", import.meta.url).pathname;
+    const FAKE_AGY = fileURLToPath(new URL("./fakes/fake-agy.ts", import.meta.url));
     const previous = { command: process.env.MULTIAGENTS_ANTIGRAVITY_COMMAND, log: process.env.FAKE_AGY_LOG };
     process.env.MULTIAGENTS_ANTIGRAVITY_COMMAND = `bun ${FAKE_AGY}`;
     process.env.FAKE_AGY_LOG = path.join(tmpDir, "agy.log");
@@ -824,7 +825,7 @@ describe("ensureMcpConfigs — antigravity", () => {
 });
 
 describe("detectAgent — antigravity", () => {
-  const FAKE_AGY = new URL("./fakes/fake-agy.ts", import.meta.url).pathname;
+  const FAKE_AGY = fileURLToPath(new URL("./fakes/fake-agy.ts", import.meta.url));
   let previous: string | undefined;
   beforeEach(() => { previous = process.env.MULTIAGENTS_ANTIGRAVITY_COMMAND; });
   afterEach(() => {

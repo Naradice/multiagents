@@ -5,12 +5,13 @@
  */
 
 import { test, expect, describe, afterEach } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ClaudeDriver, buildClaudeArgs } from "../orchestrator/claude-driver.ts";
 
-const FAKE = new URL("./fakes/fake-claude.ts", import.meta.url).pathname;
+const FAKE = fileURLToPath(new URL("./fakes/fake-claude.ts", import.meta.url));
 const drivers: ClaudeDriver[] = [];
 
 afterEach(async () => {
