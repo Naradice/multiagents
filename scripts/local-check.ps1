@@ -17,21 +17,30 @@ if (-not (Test-Path (Join-Path $root "node_modules"))) {
   }
 }
 
+# Last "N <word>" line of bun's output: bun prints its summary block last.
+function Get-LastBunCount([string]$text, [string]$word) {
+  $all = [regex]::Matches($text, "(?m)^\s*(\d+) $word\s*$")
+  if ($all.Count -eq 0) { return $null }
+  return [int]$all[$all.Count - 1].Groups[1].Value
+}
+
+# A command that is not found leaves $LASTEXITCODE unchanged; reset it so a stale 0 cannot pass.
+$LASTEXITCODE = $null
 $bunOut = & bun test 2>&1 | ForEach-Object { "$_" }
-$bunCode = $LASTEXITCODE
+$bunCode = if ($null -eq $LASTEXITCODE) { 1 } else { $LASTEXITCODE }
+# FORCE_COLOR adds ANSI escape codes around the counts; strip them before parsing.
+$bunText = [regex]::Replace(($bunOut -join "`n"), '\x1b\[[0-9;]*[A-Za-z]', '')
 # Counts must be parsed, not defaulted: an unreadable summary is a failure, never a pass.
-$bunText = $bunOut -join "`n"
-$passM = [regex]::Match($bunText, '(?m)^\s*(\d+) pass\s*$')
-$failM = [regex]::Match($bunText, '(?m)^\s*(\d+) fail\s*$')
-$skipM = [regex]::Match($bunText, '(?m)^\s*(\d+) skip\s*$')
-$countsParsed = $passM.Success -and $failM.Success
-$pass = if ($passM.Success) { [int]$passM.Groups[1].Value } else { $null }
-$fail = if ($failM.Success) { [int]$failM.Groups[1].Value } else { $null }
-$skip = if ($skipM.Success) { [int]$skipM.Groups[1].Value } else { 0 }
+$pass = Get-LastBunCount $bunText 'pass'
+$fail = Get-LastBunCount $bunText 'fail'
+$skip = Get-LastBunCount $bunText 'skip'
+$countsParsed = ($null -ne $pass) -and ($null -ne $fail)
+if ($null -eq $skip) { $skip = 0 }
 $bunOut | Select-Object -Last 8 | ForEach-Object { Write-Host $_ }
 
+$LASTEXITCODE = $null
 $tscOut = & bunx tsc --noEmit 2>&1 | ForEach-Object { "$_" }
-$tscCode = $LASTEXITCODE
+$tscCode = if ($null -eq $LASTEXITCODE) { 1 } else { $LASTEXITCODE }
 $tscErrors = @($tscOut | Where-Object { $_ -match 'error TS\d+' }).Count
 $tscOut | Select-Object -Last 8 | ForEach-Object { Write-Host $_ }
 Pop-Location
