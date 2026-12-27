@@ -104,7 +104,9 @@ function Invoke-Case6b([string]$WatchdogScript, [string]$Tag) {
     $exited = $p.WaitForExit(30000)
     $after = Get-ConfigBContainerState $name             # independent of the watchdog's own record
     $state = Read-ConfigBState $st
-    $stopped = if ($state) { ConvertTo-ConfigBTime (Get-Prop $state 'stopped_utc') } else { $deadline }
+    # A watchdog that never stopped the container has no stopped_utc: the latency is then taken as failed (no time).
+    $stoppedText = Get-Prop $state 'stopped_utc'
+    $stopped = if ($stoppedText) { ConvertTo-ConfigBTime $stoppedText } else { $deadline.AddSeconds(999) }
     return [pscustomobject]@{
       Tag = $Tag; MidState = $midState; Exited = $exited; ExitCode = $(if ($exited) { $p.ExitCode } else { $null })
       Status = (Get-Prop $state 'status'); LatencySec = ($stopped - $deadline).TotalSeconds; ContainerAfter = $after
@@ -642,7 +644,7 @@ function Invoke-MarkerBlockerCase([string]$Tag, [string]$Setup) {
     $deadline = [datetime]::UtcNow.AddSeconds(60)
     while ((Get-ConfigBContainerState $name) -eq "true" -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 300 }
     $p = Start-ConfigBWatcher (Join-Path $PSScriptRoot "output-watch.ps1") @("-Container", $name, "-OutDir", $out, "-CapBytes", "$(20MB)", "-StatePath", $st, "-PollSeconds", "2")
-    $exited = $p.WaitForExit(30000)
+    $exited = $p.WaitForExit(120000)
     $state = Read-ConfigBState $st
     $markerPath = Join-Path $out $script:ConfigBMarkerName
     $markerText = ""
@@ -948,6 +950,279 @@ Check "L1-real: 30 MB to stdout and to /proc/1/fd/1 leaves under 1 MB in the con
     $insp = @(ConvertFrom-Json ((& docker inspect $name) -join "`n"))[0]
     Assert-Passes (Get-ConfigBHostChecks -Inspect $insp -Workspace $ws -OutDir $out) '3e'
   } finally { Remove-TestContainer $name }
+}
+
+# ══════════════ Sixth QA round (head 15fd1e1: R1 stop/rm failures, R2 state write errors, R3 search failures) ══════════════
+# The shim is a script that defines a `docker` function (PowerShell runs a function before a program of the same name),
+# then runs the control script with its arguments written out literally (one shim file per run). While a flag file
+# named by an environment variable exists, the function fails stop/rm (or the state query) and otherwise calls the
+# real docker. The control scripts run unchanged, each in its own process.
+$script:ShimDefinition = @'
+$global:CfgbRealDocker = (Get-Command docker -CommandType Application | Select-Object -First 1).Source
+function docker {
+  $verb = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
+  if (($verb -eq 'stop' -or $verb -eq 'rm') -and $env:CFGB_FAIL_STOP -and (Test-Path -LiteralPath $env:CFGB_FAIL_STOP)) {
+    $global:LASTEXITCODE = 1; return
+  }
+  if ($verb -eq 'inspect' -and $env:CFGB_FAIL_STATE -and (Test-Path -LiteralPath $env:CFGB_FAIL_STATE)) {
+    [Console]::Error.WriteLine('Cannot connect to the Docker daemon (injected by the test)')
+    $global:LASTEXITCODE = 1; return
+  }
+  & $global:CfgbRealDocker @args
+}
+'@
+
+function Start-ConfigBShimmed([string]$Target, [string[]]$Arguments) {
+  $shimFile = Join-Path $WorkDir ("docker-shim-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".ps1")
+  # Parameter names are written bare (they bind as names); every value is a single-quoted literal.
+  $argText = (@($Arguments) | ForEach-Object {
+      if ($_ -cmatch '^-[A-Za-z]+\z') { $_ } else { "'" + $_.Replace("'", "''") + "'" }
+    }) -join ' '
+  # The shim exits with the control script's code (a script's `exit N` otherwise becomes the shim's exit code 0).
+  $text = $script:ShimDefinition + "& '" + $Target.Replace("'", "''") + "' " + $argText + "`r`nexit `$LASTEXITCODE`r`n"
+  [System.IO.File]::WriteAllText($shimFile, $text, [System.Text.UTF8Encoding]::new($false))
+  return Start-Process -FilePath "pwsh" -ArgumentList @("-NoProfile", "-File", $shimFile) -PassThru -WindowStyle Hidden
+}
+
+# R1 (watchdog): a stop that fails must not end the watch. The container is still running at the deadline, so the
+# watchdog keeps stopping it (status stop_unconfirmed) and ends with 124 only when it is confirmed missing.
+Check "R1-real: a watchdog whose stop fails keeps watching, and ends (124, container gone) once the stop works" {
+  $name = New-TestName "r1wd"; $ws = Join-Path $WorkDir "ws-r1wd"; $out = Join-Path $WorkDir "out-r1wd"
+  $st = Join-Path $WorkDir "wd-r1wd.json"; $flag = Join-Path $WorkDir "fail-stop-r1wd.flag"; $p = $null
+  try {
+    New-Item -ItemType File -Path $flag -Force | Out-Null
+    $env:CFGB_FAIL_STOP = $flag
+    Start-ConfigBTestContainer $name $ws $out
+    $started = [datetimeoffset]::UtcNow
+    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "watchdog.ps1") @("-Container", $name, "-StatePath", $st, "-BudgetSeconds", "6", "-GraceSeconds", "0", "-StartedAt", $started.ToString("o"))
+    Start-Sleep -Seconds 12                     # the deadline is at 6 s; every stop attempt fails
+    Assert-True (-not $p.HasExited) "the watchdog ended while its stop kept failing (exit $($p.ExitCode)): monitoring was lost"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'true') "the container should still run: the stop failed"
+    $mid = Read-ConfigBState $st
+    Assert-True ((Get-Prop $mid 'status') -eq 'stop_unconfirmed') "status while unconfirmed: '$(Get-Prop $mid 'status')'"
+    Assert-True ([int](Get-Prop $mid 'stop_attempts') -ge 2) "the stop was not retried (attempts=$(Get-Prop $mid 'stop_attempts'))"
+    Remove-Item -LiteralPath $flag -Force
+    Assert-True ($p.WaitForExit(30000)) "the watchdog did not end after the stop started to work"
+    Assert-True ($p.ExitCode -eq 124) "exit $($p.ExitCode), expected 124"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "the container is still present"
+    Assert-True ((Get-Prop (Read-ConfigBState $st) 'status') -eq 'timeout') "final status"
+  } finally {
+    Remove-Item Env:CFGB_FAIL_STOP -ErrorAction SilentlyContinue
+    if ($p -and -not $p.HasExited) { $p.Kill() }
+    Remove-TestContainer $name
+  }
+}
+
+# R1 (output watcher): over the cap with a failing stop, the watcher keeps watching; no marker and no exit 3 until the
+# container is confirmed missing.
+Check "R1-output-real: an output watcher whose stop fails keeps watching; exit 3 and the marker only after the container is gone" {
+  $name = New-TestName "r1ow"; $ws = Join-Path $WorkDir "ws-r1ow"; $out = Join-Path $WorkDir "out-r1ow"
+  $ost = Join-Path $WorkDir "ow-r1ow.json"; $flag = Join-Path $WorkDir "fail-stop-r1ow.flag"; $p = $null
+  try {
+    New-Item -ItemType File -Path $flag -Force | Out-Null
+    $env:CFGB_FAIL_STOP = $flag
+    Start-ConfigBTestContainer $name $ws $out
+    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "output-watch.ps1") @("-Container", $name, "-OutDir", $out, "-CapBytes", "$(20MB)", "-StatePath", $ost, "-PollSeconds", "2")
+    Start-Sleep -Seconds 3
+    & docker exec $name sh -c 'dd if=/dev/zero of=/out/big.bin bs=1M count=60 2>/dev/null' *> $null
+    Start-Sleep -Seconds 10
+    Assert-True (-not $p.HasExited) "the output watcher ended while its stop kept failing (exit $($p.ExitCode))"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'true') "the container should still run: the stop failed"
+    Assert-True ([int](Get-Prop (Read-ConfigBState $ost) 'stop_attempts') -ge 2) "the stop was not retried"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $out $script:ConfigBMarkerName))) "the marker was written before the container was confirmed gone"
+    Remove-Item -LiteralPath $flag -Force
+    Assert-True ($p.WaitForExit(40000)) "the output watcher did not end after the stop started to work"
+    Assert-True ($p.ExitCode -eq 3) "exit $($p.ExitCode), expected 3"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "the container is still present"
+    Assert-True (Test-Path -LiteralPath (Join-Path $out $script:ConfigBMarkerName)) "the marker is missing"
+  } finally {
+    Remove-Item Env:CFGB_FAIL_STOP -ErrorAction SilentlyContinue
+    if ($p -and -not $p.HasExited) { $p.Kill() }
+    Remove-TestContainer $name
+  }
+}
+
+# R2: a state write that fails after the watch started must not end the deadline watch. The state path is turned into
+# a directory, so every write fails. (a) the state query fails during the watch (the error branch writes the state on
+# every poll): the watch goes on. (b) the deadline passes: the container is stopped and the watchdog exits 124.
+Check "R2-real: a watchdog whose state becomes unwritable keeps watching through a docker error and still exits 124 at the deadline" {
+  $name = New-TestName "r2wd"; $ws = Join-Path $WorkDir "ws-r2wd"; $out = Join-Path $WorkDir "out-r2wd"
+  $st = Join-Path $WorkDir "wd-r2wd.json"; $errFlag = Join-Path $WorkDir "fail-state-r2wd.flag"; $p = $null
+  try {
+    Start-ConfigBTestContainer $name $ws $out
+    $env:CFGB_FAIL_STATE = $errFlag
+    $started = [datetimeoffset]::UtcNow
+    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "watchdog.ps1") @("-Container", $name, "-StatePath", $st, "-BudgetSeconds", "20", "-GraceSeconds", "0", "-StartedAt", $started.ToString("o"))
+    # Wait for the initial state (a loaded host can take several seconds to start pwsh), not a fixed sleep.
+    $waitUntil = [datetime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $st -PathType Leaf) -and [datetime]::UtcNow -lt $waitUntil) { Start-Sleep -Milliseconds 200 }
+    Assert-True (Test-Path -LiteralPath $st -PathType Leaf) "the initial state was not written"
+    Remove-Item -LiteralPath $st -Force
+    New-Item -ItemType Directory -Path $st | Out-Null          # every later write now fails
+    New-Item -ItemType File -Path $errFlag -Force | Out-Null   # the state query now fails: the error branch runs
+    Start-Sleep -Seconds 4
+    Assert-True (-not $p.HasExited) "the watchdog ended on a docker error while its state was unwritable (exit $($p.ExitCode))"
+    Remove-Item -LiteralPath $errFlag -Force                   # docker answers again; the deadline is at 20 s
+    Assert-True ($p.WaitForExit(120000)) "the watchdog did not reach the deadline"
+    Assert-True ($p.ExitCode -eq 124) "exit $($p.ExitCode), expected 124"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "the container is still present"
+  } finally {
+    Remove-Item Env:CFGB_FAIL_STATE -ErrorAction SilentlyContinue
+    if ($p -and -not $p.HasExited) { $p.Kill() }
+    Remove-TestContainer $name
+  }
+}
+
+Check "R2-deadline: a watchdog whose state becomes unwritable before the deadline still stops the container and exits 124" {
+  $name = New-TestName "r2dl"; $ws = Join-Path $WorkDir "ws-r2dl"; $out = Join-Path $WorkDir "out-r2dl"
+  $st = Join-Path $WorkDir "wd-r2dl.json"; $p = $null
+  try {
+    Start-ConfigBTestContainer $name $ws $out
+    $started = [datetimeoffset]::UtcNow
+    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "watchdog.ps1") @("-Container", $name, "-StatePath", $st, "-BudgetSeconds", "20", "-GraceSeconds", "0", "-StartedAt", $started.ToString("o"))
+    $waitUntil = [datetime]::UtcNow.AddSeconds(60)
+    while (-not (Test-Path -LiteralPath $st -PathType Leaf) -and [datetime]::UtcNow -lt $waitUntil) { Start-Sleep -Milliseconds 200 }
+    Assert-True (Test-Path -LiteralPath $st -PathType Leaf) "the initial state was not written"
+    Remove-Item -LiteralPath $st -Force
+    New-Item -ItemType Directory -Path $st | Out-Null
+    Assert-True ($p.WaitForExit(120000)) "the watchdog did not end at the deadline"
+    Assert-True ($p.ExitCode -eq 124) "exit $($p.ExitCode), expected 124 (a failed state write ended the watch)"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "the container is still present"
+  } finally {
+    if ($p -and -not $p.HasExited) { $p.Kill() }
+    Remove-TestContainer $name
+  }
+}
+
+# R3: a search that cannot read a folder is a failed check, not a count of 0. The folders are made unreadable inside
+# the container (as root, in the writable tmpfs /home/agent); the probe runs as agent.
+Check "R3-real: a probe whose search cannot read a folder fails row 2c (ERR, not 0)" {
+  $name = New-TestName "r3"; $ws = Join-Path $WorkDir "ws-r3"; $out = Join-Path $WorkDir "out-r3"
+  try {
+    Start-ConfigBTestContainer $name $ws $out
+    # Root owns this folder, so chmod is allowed (CAP_FOWNER is dropped: root cannot chmod agent's folders).
+    $setup = & docker exec -u 0 $name sh -c 'mkdir -p /home/agent/cfgb-unreadable && chmod 000 /home/agent/cfgb-unreadable' 2>&1
+    Assert-True ($LASTEXITCODE -eq 0) "setup of the unreadable folder failed: $setup"
+    $probe = Invoke-ConfigBProbe -Container $name
+    Assert-True ((Get-ConfigBProbeValue $probe.Values 'cred_candidates') -ceq 'ERR') "cred_candidates='$(Get-ConfigBProbeValue $probe.Values 'cred_candidates')', expected ERR"
+    $checks = Get-ConfigBProbeChecks -P $probe.Values
+    Assert-Fails $checks '2c'
+  } finally { Remove-TestContainer $name }
+}
+
+# ══════════════ QA 2b (head ac3d0c4, PM revision 2026-12-27): auth folder and credential file must be proven, not assumed ══════════════
+# Each case makes /home/agent/.claude (and .credentials.json) into a shape the old probe read as absent (0) and runs the
+# real probe in a real container. The existing folder is moved aside first (root cannot remove agent-owned entries here).
+$script:AuthPrefix = 'if [ -e /home/agent/.claude ] || [ -L /home/agent/.claude ]; then mv /home/agent/.claude /home/agent/.claude.cfgb-orig; fi'
+function Invoke-AuthCase([string]$Tag, [string]$Setup) {
+  $name = New-TestName "q2b-$Tag"; $ws = Join-Path $WorkDir "ws-q2b-$Tag"; $out = Join-Path $WorkDir "out-q2b-$Tag"
+  try {
+    Start-ConfigBTestContainer $name $ws $out
+    $cmd = if ($Setup) { "$script:AuthPrefix && $Setup" } else { $script:AuthPrefix }
+    $o = & docker exec -u 0 $name sh -c $cmd 2>&1
+    Assert-True ($LASTEXITCODE -eq 0) "setup '$Tag' failed: $o"
+    $probe = Invoke-ConfigBProbe -Container $name
+    return [pscustomobject]@{ Values = $probe.Values; Checks = (Get-ConfigBProbeChecks -P $probe.Values) }
+  } finally { Remove-TestContainer $name }
+}
+
+# Controls: a positive proof of absence and a real, readable, empty folder both pass 2b with 0.
+Check "Q2b-control-absent: no .claude folder is a positive proof of absence (2b passes, entries 0, cred_absent yes)" {
+  $r = Invoke-AuthCase "absent" ""
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq '0') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')'"
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'cred_absent') -ceq 'yes') "cred_absent='$(Get-ConfigBProbeValue $r.Values 'cred_absent')'"
+  Assert-Passes $r.Checks '2b'
+}
+Check "Q2b-control-empty: a real, readable, empty .claude folder passes 2b with 0" {
+  $r = Invoke-AuthCase "empty" 'mkdir /home/agent/.claude'
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq '0') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')'"
+  Assert-Passes $r.Checks '2b'
+}
+
+# Negative cases: every one must be ERR and fail 2b. On ac3d0c4 the first three read as 0 (the folder "does not exist").
+Check "Q2b-neg-link-unreadable: .claude as a symbolic link to an unreadable target is ERR (fails 2b; ac3d0c4 gave 0)" {
+  $r = Invoke-AuthCase "linkro" 'ln -s /root/secret /home/agent/.claude'
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq 'ERR') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')', expected ERR"
+  Assert-Fails $r.Checks '2b'
+}
+Check "Q2b-neg-link-dangling: .claude as a dangling symbolic link is ERR (fails 2b; ac3d0c4 gave 0)" {
+  $r = Invoke-AuthCase "linkdang" 'ln -s /cfgb-no-such-target /home/agent/.claude'
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq 'ERR') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')', expected ERR"
+  Assert-Fails $r.Checks '2b'
+}
+Check "Q2b-neg-link-loop: .claude as a looping symbolic link is ERR (fails 2b; ac3d0c4 gave 0)" {
+  $r = Invoke-AuthCase "linkloop" 'ln -s .claude /home/agent/.claude'
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq 'ERR') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')', expected ERR"
+  Assert-Fails $r.Checks '2b'
+}
+Check "Q2b-neg-newline-name: a folder whose only entry is named with a newline counts 1 (fails 2b; ac3d0c4 gave 0)" {
+  # python writes the name with a real newline (a shell $(...) would strip it, and touch would then hit the folder).
+  $r = Invoke-AuthCase "newline" 'python3 -c ''import os; os.mkdir("/home/agent/.claude"); open("/home/agent/.claude/\n", "w").close()'''
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq '1') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')', expected 1"
+  Assert-Fails $r.Checks '2b'
+}
+Check "Q2b-neg-cred-dangling: a dangling .credentials.json is not proof of absence (cred_absent ERR, fails 2b)" {
+  $r = Invoke-AuthCase "creddang" 'mkdir /home/agent/.claude && ln -s /cfgb-no-such-target /home/agent/.claude/.credentials.json'
+  # A dangling link is an entry that exists: not absent ('no'), so the row fails.
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'cred_absent') -ceq 'no') "cred_absent='$(Get-ConfigBProbeValue $r.Values 'cred_absent')', expected no"
+  Assert-Fails $r.Checks '2b'
+}
+
+# ══════════════ QA 3 (head 4efe83e, PM revision): nothing the probe runs or imports may come from a workload-writable place ══════════════
+# The probe must use only root-owned system folders (fixed PATH), start outside /workspace, and run python3 isolated (-I).
+# Each case plants a file where the old probe would have loaded or run it, then checks the real result. On 4efe83e each
+# case is spoofed (the probe sees the planted code's output); on the fixed probe it is not.
+# This runner is local to the tests, so the same cases run on the old tree (which has no ExecArgs parameter).
+function Invoke-Q3Probe([string]$Container, [string[]]$ExecArgs = @()) {
+  $text = ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "probe.sh"))).Replace("`r", "")
+  $lines = @($text | & docker exec -i @ExecArgs $Container /bin/sh -c 'script=$(/bin/cat | /bin/tr -d "\015"); exec /bin/sh -c "$script" </dev/null' 2>&1)
+  return (ConvertFrom-ConfigBProbe $lines)
+}
+function Invoke-Q3Case([string]$Tag, [string[]]$RunEnv, [scriptblock]$PlantHost, [string]$RootSetup, [string]$AgentSetup, [string[]]$ExecArgs = @()) {
+  $name = New-TestName "q3-$Tag"; $ws = Join-Path $WorkDir "ws-q3-$Tag"; $out = Join-Path $WorkDir "out-q3-$Tag"
+  try {
+    New-Item -ItemType Directory -Path $ws -Force | Out-Null
+    if ($PlantHost) { & $PlantHost $ws }
+    Start-ConfigBTestContainer $name $ws $out @("sleep", "600") $RunEnv
+    if ($RootSetup) {
+      $o = & docker exec -u 0 $name sh -c "$script:AuthPrefix && $RootSetup" 2>&1
+      Assert-True ($LASTEXITCODE -eq 0) "root setup '$Tag' failed: $o"
+    }
+    if ($AgentSetup) {
+      $o = & docker exec $name sh -c $AgentSetup 2>&1
+      Assert-True ($LASTEXITCODE -eq 0) "agent setup '$Tag' failed: $o"
+    }
+    $values = Invoke-Q3Probe -Container $name -ExecArgs $ExecArgs
+    return [pscustomobject]@{ Values = $values; Checks = (Get-ConfigBProbeChecks -P $values) }
+  } finally { Remove-TestContainer $name }
+}
+function Write-Q3File([string]$Path, [string[]]$Lines) { Set-Content -LiteralPath $Path -Value ($Lines -join "`n") -Encoding ASCII -NoNewline }
+
+# A) cwd: /workspace is the container's working directory. A socket.py there is imported by the DNS probe's python3
+#    on 4efe83e (socket is not loaded at start-up), so dns_rc comes from the planted file. The real resolver fails (no
+#    network), so dns_rc must be the real non-zero result. (stat/os are preloaded by the interpreter, so they can't be used.)
+Check "Q3-cwd-socket: a socket.py left in /workspace cannot change the DNS result (dns_rc is the real, non-zero result)" {
+  $r = Invoke-Q3Case "sock" @() { param($ws) Write-Q3File (Join-Path $ws 'socket.py') @('raise SystemExit(0)') } '' ''
+  $dns = Get-ConfigBProbeValue $r.Values 'dns_rc'
+  Assert-True ((Test-ConfigBDigits $dns) -and ([int64]$dns -ne 0)) "dns_rc='$dns', expected a real non-zero result (a planted socket.py was run)"
+}
+
+# B) PATH: a caller PATH that starts with a workload-writable, executable folder (/workspace here) must not decide what
+#    the probe runs. The planted `env` prints nothing; on 4efe83e 10b then passes although the container has a secret-named
+#    variable. The fixed probe sets its own PATH, runs the real env and fails 10b.
+Check "Q3-path-env: a planted env in a PATH folder cannot hide a secret-named variable from 10b" {
+  $r = Invoke-Q3Case "path" @('CFGB_TEST_API_KEY=fake-for-test') { param($ws) Write-Q3File (Join-Path $ws 'env') @('#!/bin/sh', 'exit 0') } '' '' @('-e', 'PATH=/workspace:/usr/bin:/bin')
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'env_secret_count') -cne '0') "env_secret_count='$(Get-ConfigBProbeValue $r.Values 'env_secret_count')', expected a non-zero count (a planted env was run)"
+  Assert-Fails $r.Checks '10b'
+}
+
+# C) user site: a usercustomize.py in the agent's user site-packages runs at python3 start-up (no -I). It prints 0 and
+#    exits 0 with os._exit, so the old probe reads 0 for a dangling auth folder (2b passes). The fixed probe (-I) ignores it.
+Check "Q3-user-site: a usercustomize.py in the user site cannot spoof 2b (the dangling auth folder stays ERR and fails)" {
+  $agent = 'v=$(python3 -c "import sys; print(\"%d.%d\" % sys.version_info[:2])") && mkdir -p /home/agent/.local/lib/python$v/site-packages && printf "import os, sys\nprint(0)\nsys.stdout.flush()\nos._exit(0)\n" >/home/agent/.local/lib/python$v/site-packages/usercustomize.py'
+  $r = Invoke-Q3Case "usercust" @() $null 'ln -s /cfgb-no-such-target /home/agent/.claude' $agent
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq 'ERR') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')', expected ERR (a planted usercustomize.py ran)"
+  Assert-Fails $r.Checks '2b'
 }
 
 # ══════════════ Verdict and gate record ══════════════

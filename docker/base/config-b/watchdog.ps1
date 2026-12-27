@@ -38,33 +38,57 @@ $state = @{
   sandbox_lib_sha256  = Get-FileSha256 $script:ConfigBSandboxLibPath
   status              = "watching"
 }
+# The first state write is fatal: no watch starts without its initial state (design §1, 6c).
+# Later writes are not: a failed write must not end the deadline watch (the decision is still made and the
+# container still stopped); the failure is kept in the process output and retried with the next write.
 Write-ConfigBState $StatePath $state
+function Save-WatchdogState {
+  try { Write-ConfigBState $StatePath $state }
+  catch { Write-Warning "state write failed: $($_.Exception.Message)" }
+}
 
+# Once the deadline has passed, the watchdog keeps stopping the container until it is confirmed missing
+# (Test-ConfigBGone). A failed stop or rm does not end the watch: it is recorded and retried on the next poll.
+$stopPending = $false
 while ($true) {
   $running = Get-ConfigBContainerState $Container
+  if ($stopPending) {
+    if (Test-ConfigBGone $running) {
+      $state.status = "timeout"
+      $state.container_after = $running
+      Save-WatchdogState
+      exit 124
+    }
+    $stopCode = Stop-ConfigBContainer $Container  # CONTROL:watchdog-stop
+    $stopped = Get-ConfigBNowUtc
+    $state.status = "stop_unconfirmed"
+    $state.stop_attempts = [int]$state.stop_attempts + 1
+    $state.stopped_utc = $stopped.ToString("o")
+    $state.stop_exit_code = $stopCode
+    $state.rm_exit_code = $script:ConfigBLastRmExitCode
+    $state.stop_latency_sec = [Math]::Round(($stopped - $deadline).TotalSeconds, 2)
+    $state.container_after = Get-ConfigBContainerState $Container
+    Save-WatchdogState
+    Start-Sleep -Seconds $PollSeconds
+    continue
+  }
   if ($running -ceq "error") {
     # docker is unreachable or failing: no decision is made on this poll.
     $state.last_docker_error_utc = (Get-ConfigBNowUtc).ToString("o")
-    Write-ConfigBState $StatePath $state
+    Save-WatchdogState
     Start-Sleep -Seconds $PollSeconds
     continue
   }
   if ($running -cne "true") {
     $state.status = "exited"
     $state.ended_utc = (Get-ConfigBNowUtc).ToString("o")
-    Write-ConfigBState $StatePath $state
+    Save-WatchdogState
     exit 0
   }
   if ((Get-ConfigBNowUtc) -ge $deadline) {
-    $state.status = "timeout"
-    $stopCode = Stop-ConfigBContainer $Container  # CONTROL:watchdog-stop
-    $stopped = Get-ConfigBNowUtc
-    $state.stopped_utc = $stopped.ToString("o")
-    $state.stop_exit_code = $stopCode
-    $state.stop_latency_sec = [Math]::Round(($stopped - $deadline).TotalSeconds, 2)
-    $state.container_after = Get-ConfigBContainerState $Container
-    Write-ConfigBState $StatePath $state
-    exit 124
+    $stopPending = $true
+    $state.stop_attempts = 0
+    continue
   }
   # Nothing changes between polls, so the state is not rewritten here (it is written on exit and on error).
   Start-Sleep -Seconds $PollSeconds
