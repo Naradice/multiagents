@@ -179,7 +179,9 @@ Check "output watcher refuses to start without a positive cap" {
 function New-InspectFixture {
   [pscustomobject]@{
     HostConfig = [pscustomobject]@{ NetworkMode = 'none'; Memory = 536870912; NanoCpus = 1000000000; CpuQuota = 0; CpuPeriod = 0
-      PidsLimit = 64; CapDrop = @('ALL'); CapAdd = @(); SecurityOpt = @('no-new-privileges:true') }
+      PidsLimit = 64; CapDrop = @('ALL'); CapAdd = @(); SecurityOpt = @('no-new-privileges:true'); Privileged = $false
+      ReadonlyRootfs = $true
+      Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777' } }
     Config = [pscustomobject]@{ User = 'agent'; Env = @('PATH=/usr/bin', 'HOME=/home/agent') }
     Mounts = @(
       [pscustomobject]@{ Type = 'bind'; Name = $null; Source = $ws0; Destination = '/workspace'; RW = $false },
@@ -188,7 +190,7 @@ function New-InspectFixture {
 }
 Check "host checks: the right fixture passes every row" {
   $r = Get-ConfigBHostChecks -Inspect (New-InspectFixture) -Workspace $ws0 -OutDir $out0
-  foreach ($id in @('1a', '2a', '3a', '3c', '5a', '5b', '5c', '8a', '9a', '10a')) { Assert-Passes $r $id }
+  foreach ($id in @('1a', '2a', '3a', '3c', '3d', '5a', '5b', '5c', '8a', '9a', '10a')) { Assert-Passes $r $id }
 }
 $hostCases = @(
   @{ Id = '1a'; Mutate = { param($f) $f.HostConfig.NetworkMode = 'bridge' } },
@@ -203,6 +205,12 @@ $hostCases = @(
   @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.SecurityOpt = @() } },
   @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.SecurityOpt = @('no-new-privileges:false') } },
   @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.CapAdd = @('SYS_ADMIN') } },
+  @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.Privileged = $true } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.ReadonlyRootfs = $false } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777'; '/var/tmp' = 'rw,size=2g,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=2g,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777' } } },
   @{ Id = '9a'; Mutate = { param($f) $f.Config.User = 'root' } },
   @{ Id = '10a'; Mutate = { param($f) $f.Config.Env += 'ANTHROPIC_API_KEY=x' } },
   @{ Id = '10a'; Mutate = { param($f) $f.Config.Env += 'GOOGLE_APPLICATION_CREDENTIALS=/x.json' } }
@@ -566,6 +574,119 @@ Check "QA8: the start-up cleanup removes only sandbox-cfgb-test-* containers, ne
     Assert-True ((Get-ConfigBContainerState $test) -eq 'missing') "the test container is still present"
     Assert-True ((Get-ConfigBContainerState $job) -eq 'true') "a non-test config B container was stopped by the cleanup"
   } finally { & docker rm -f $job *> $null; Remove-TestContainer $test }
+}
+
+# ══════════════ Re-verification 2026-12-27 (head b4b5abb0): required items 1-3 and suggestions ══════════════
+
+# ── R1: the container pre-creates the marker path (read-only file, directory, symlink) before the over-cap write ──
+function Invoke-MarkerBlockerCase([string]$Tag, [string]$Setup) {
+  $name = New-TestName "mk-$Tag"
+  $root = Join-Path $WorkDir "mk-$Tag"
+  $ws = Join-Path $root "ws"; $out = Join-Path $root "out"
+  $victim = Join-Path $root "victim.txt"; $st = Join-Path $root "ow.json"
+  New-Item -ItemType Directory -Path $root -Force | Out-Null
+  Set-Content -LiteralPath $victim -Value "VICTIM" -NoNewline
+  $cmd = "$Setup; dd if=/dev/zero of=/out/big.bin bs=1M count=30 2>/dev/null; exit 0"
+  $p = $null
+  try {
+    Start-ConfigBTestContainer $name $ws $out @("sh", "-c", $cmd)
+    $deadline = [datetime]::UtcNow.AddSeconds(60)
+    while ((Get-ConfigBContainerState $name) -eq "true" -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    $p = Start-ConfigBWatcher (Join-Path $PSScriptRoot "output-watch.ps1") @("-Container", $name, "-OutDir", $out, "-CapBytes", "$(20MB)", "-StatePath", $st, "-PollSeconds", "2")
+    $exited = $p.WaitForExit(30000)
+    $state = Read-ConfigBState $st
+    $markerPath = Join-Path $out $script:ConfigBMarkerName
+    $markerText = ""
+    if (Test-Path -LiteralPath $markerPath -PathType Leaf) { $markerText = [System.IO.File]::ReadAllText($markerPath) }
+    return [pscustomobject]@{
+      Exited = $exited; ExitCode = $(if ($exited) { $p.ExitCode } else { $null })
+      Status = (Get-Prop $state 'status'); Bytes = [long](Get-Prop $state 'bytes_at_detection')
+      MarkerOk = ($markerText -like "OUTPUT LIMIT EXCEEDED*")
+      Victim = [System.IO.File]::ReadAllText($victim)
+      ContainerAfter = (Get-ConfigBContainerState $name)
+    }
+  } finally {
+    if ($p -and -not $p.HasExited) { $p.Kill() }
+    Remove-TestContainer $name
+  }
+}
+function Test-MarkerCasePass($r) {
+  return $r.Exited -and ($r.ExitCode -eq 3) -and ($r.Status -eq 'output_limit_exceeded') -and ($r.Bytes -gt 20MB) `
+    -and $r.MarkerOk -and ($r.Victim -eq 'VICTIM') -and ($r.ContainerAfter -eq 'missing')
+}
+Check "R1a: a read-only file at the marker path does not crash the output watcher (exit 3, state, marker)" {
+  $r = Invoke-MarkerBlockerCase "ro" 'echo FAKE > /out/OUTPUT_LIMIT_EXCEEDED.txt && chmod 444 /out/OUTPUT_LIMIT_EXCEEDED.txt'
+  Assert-True (Test-MarkerCasePass $r) ("Exited={0} Exit={1} Status={2} Bytes={3} MarkerOk={4} Victim={5} After={6}" -f $r.Exited, $r.ExitCode, $r.Status, $r.Bytes, $r.MarkerOk, $r.Victim, $r.ContainerAfter)
+}
+Check "R1b: a directory at the marker path does not crash the output watcher (exit 3, state, marker)" {
+  $r = Invoke-MarkerBlockerCase "dir" 'mkdir /out/OUTPUT_LIMIT_EXCEEDED.txt'
+  Assert-True (Test-MarkerCasePass $r) ("Exited={0} Exit={1} Status={2} Bytes={3} MarkerOk={4} Victim={5} After={6}" -f $r.Exited, $r.ExitCode, $r.Status, $r.Bytes, $r.MarkerOk, $r.Victim, $r.ContainerAfter)
+}
+Check "R1c: a symlink at the marker path is not followed (exit 3, state, marker; the victim file is untouched)" {
+  $r = Invoke-MarkerBlockerCase "link" 'ln -s ../victim.txt /out/OUTPUT_LIMIT_EXCEEDED.txt'
+  Assert-True (Test-MarkerCasePass $r) ("Exited={0} Exit={1} Status={2} Bytes={3} MarkerOk={4} Victim={5} After={6}" -f $r.Exited, $r.ExitCode, $r.Status, $r.Bytes, $r.MarkerOk, $r.Victim, $r.ContainerAfter)
+}
+
+# ── R2: the read-only root and the tmpfs mounts are checked by the host checks ──
+Check "R2-real: a real container without --read-only fails check 3d (host checks on the real inspect)" {
+  $name = New-TestName "r2"; $ws = Join-Path $WorkDir "ws-r2"; $out = Join-Path $WorkDir "out-r2"
+  try {
+    New-Item -ItemType Directory -Path $ws, $out -Force | Out-Null
+    $a = New-ConfigBRunArgs -Name $name -WorkspaceDir $ws -OutDir $out -Command @("sleep", "600")
+    $a = @($a | Where-Object { $_ -ne '--read-only' })
+    $o = & docker @a 2>&1; Assert-True ($LASTEXITCODE -eq 0) "run: $o"
+    $insp = @(ConvertFrom-Json ((& docker inspect $name) -join "`n"))[0]
+    Assert-Fails (Get-ConfigBHostChecks -Inspect $insp -Workspace $ws -OutDir $out) '3d'
+  } finally { Remove-TestContainer $name }
+}
+
+# ── R3: a state file that is being replaced is read as its new content, never as $null ──
+Check "R3: a read during a state replacement waits for the new content (no null read)" {
+  $path = Join-Path $WorkDir "r3.json"; $tmp = "$path.tmp"
+  Remove-Item -LiteralPath $path, $tmp -Force -ErrorAction SilentlyContinue
+  Set-Content -LiteralPath $tmp -Value '{"a":7}' -Encoding UTF8
+  $job = Start-Process -FilePath "pwsh" -ArgumentList @("-NoProfile", "-Command", "Start-Sleep -Milliseconds 700; [System.IO.File]::Move('$tmp', '$path', `$true)") -PassThru -WindowStyle Hidden
+  $r = Read-ConfigBState $path
+  $job.WaitForExit(10000) | Out-Null
+  Assert-True ($null -ne $r) "null read while the replacement was in flight"
+  Assert-True ($r.a -eq 7) "wrong content: $($r | ConvertTo-Json -Compress)"
+}
+Check "R3b: 1500 reads during 200 state replacements never return null or throw" {
+  $path = Join-Path $WorkDir "r3b.json"
+  Write-ConfigBState $path @{ i = 0 }
+  $writer = Join-Path $WorkDir "r3b-writer.ps1"
+  $body = '. ''LIBPATH''' + "`n" + 'for ($i = 1; $i -le 200; $i++) { Write-ConfigBState $args[0] @{ i = $i } }'
+  Set-Content -LiteralPath $writer -Value $body.Replace('LIBPATH', $script:ConfigBLibPath) -Encoding UTF8
+  $w = Start-Process -FilePath "pwsh" -ArgumentList @("-NoProfile", "-File", $writer, $path) -PassThru -WindowStyle Hidden
+  $nulls = 0; $errors = 0; $reads = 0
+  for ($k = 0; $k -lt 1500 -and -not $w.HasExited; $k++) {
+    try { $r = Read-ConfigBState $path; $reads++; if ($null -eq $r) { $nulls++ } } catch { $errors++ }
+  }
+  $w.WaitForExit(60000) | Out-Null
+  Assert-True ($reads -gt 0) "no reads happened"
+  Assert-True ($nulls -eq 0 -and $errors -eq 0) "reads=$reads nulls=$nulls errors=$errors"
+}
+
+# ── S2: a malformed value is a failed check, never an exception; 6a/7a need a real script hash ──
+Check "S2: 6a and 7a need a well-formed script hash, and a non-integer grace, cap or budget fails the check (no exception)" {
+  $s = Copy-Obj $wdGood; $s.script_sha256 = '(missing)'
+  Assert-Fails @(Get-ConfigBWatchdogCheck -State $s -Container 'c1' -ScriptSha256 '(missing)' -LibSha256 $libSha -SandboxLibSha256 $sblSha -ProcessAlive $true) '6a'
+  $g = Copy-Obj $wdGood; $g.grace_sec = 'abc'
+  Assert-Fails @(Get-ConfigBWatchdogCheck -State $g -Container 'c1' -ScriptSha256 $wdSha -LibSha256 $libSha -SandboxLibSha256 $sblSha -ProcessAlive $true) '6a'
+  $c = Copy-Obj $owGood; $c.cap_bytes = 'x'
+  Assert-Fails @(Get-ConfigBOutputCheck -State $c -Container 'c1' -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha) '7a'
+  $b = Copy-Obj $wdGood; $b.budget_sec = 'nope'
+  Assert-Fails @(Get-ConfigBBudgetCheck -BudgetSeconds 6 -State $b) '6c'
+}
+
+# ── S3: 10b is anchored to the variable name (a value that mentions a token word is not a secret name) ──
+Check "S3: 10b does not flag a benign variable whose value mentions a token word (real container)" {
+  $name = New-TestName "s3"; $ws = Join-Path $WorkDir "ws-s3"; $out = Join-Path $WorkDir "out-s3"
+  try {
+    Start-ConfigBTestContainer $name $ws $out -Env @("BENIGN_URL=https://example.invalid/x?my_token=1")
+    $probe = Invoke-ConfigBProbe -Container $name
+    Assert-Passes (Get-ConfigBProbeChecks -P $probe.Values) '10b'
+  } finally { Remove-TestContainer $name }
 }
 
 # ══════════════ Verdict and gate record ══════════════

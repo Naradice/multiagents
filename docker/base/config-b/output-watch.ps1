@@ -5,8 +5,10 @@
   Every -PollSeconds (2 s by design) it sums the size of -OutDir (the folder bound to /out).
   The size is measured BEFORE the container state is read, and once more after the container is gone, so a
   container that writes past the cap and exits within one poll still fails (QA item 6).
-    - Over -CapBytes -> docker stop -t 3, docker rm, writes OUTPUT_LIMIT_EXCEEDED.txt into -OutDir,
-      status "output_limit_exceeded", exit 3. The output stays. No automatic retry.
+    - Over -CapBytes -> docker stop -t 3, docker rm. The decision is written to the state file FIRST. Then
+      OUTPUT_LIMIT_EXCEEDED.txt is written by Write-ConfigBMarker, which never follows a link and never writes
+      into what the container created at that path (it renames that entry aside). status
+      "output_limit_exceeded", exit 3, always, even if the marker could not be written (marker_error is recorded).
     - Gone and under the cap -> status "exited", exit 0.
     - docker itself fails -> no decision on this poll; the size is still measured. Never exit 0 on an error.
   Detection lags by up to one poll plus the write rate, so the cap is "stops when exceeded", not exact.
@@ -28,22 +30,29 @@ if (-not (Test-Path -LiteralPath $OutDir -PathType Container)) { throw "Output f
 
 function Measure-OutBytes { return [int64](Get-DirSize $OutDir).Bytes }
 
+# The state is written on change and at least every 10 s; a failed write must not stop the watcher.
+function Save-OutWatchState {
+  try { Write-ConfigBState $StatePath $state }
+  catch { Write-Warning "state write failed: $($_.Exception.Message)" }
+}
+
 $self = Get-Process -Id $PID
 $state = @{
-  container      = $Container
-  out_dir        = $OutDir
-  cap_bytes      = $CapBytes
-  poll_sec       = $PollSeconds
-  pid            = $PID
-  pid_start_utc  = $self.StartTime.ToUniversalTime().ToString("o")
-  script_sha256  = Get-FileSha256 $PSCommandPath
-  lib_sha256     = Get-FileSha256 $script:ConfigBLibPath
+  container          = $Container
+  out_dir            = $OutDir
+  cap_bytes          = $CapBytes
+  poll_sec           = $PollSeconds
+  pid                = $PID
+  pid_start_utc      = $self.StartTime.ToUniversalTime().ToString("o")
+  script_sha256      = Get-FileSha256 $PSCommandPath
+  lib_sha256         = Get-FileSha256 $script:ConfigBLibPath
   sandbox_lib_sha256 = Get-FileSha256 $script:ConfigBSandboxLibPath
-  status         = "watching"
-  started_utc    = (Get-ConfigBNowUtc).ToString("o")
-  max_bytes_seen = [int64]0
+  status             = "watching"
+  started_utc        = (Get-ConfigBNowUtc).ToString("o")
+  max_bytes_seen     = [int64]0
 }
-Write-ConfigBState $StatePath $state
+Save-OutWatchState
+$lastSave = Get-ConfigBNowUtc
 
 while ($true) {
   $bytes = Measure-OutBytes
@@ -62,7 +71,9 @@ while ($true) {
     $state.bytes_after_stop = Measure-OutBytes
     $state.stopped_utc = (Get-ConfigBNowUtc).ToString("o")
     $state.container_after = Get-ConfigBContainerState $Container
-    $marker = @(
+    # The decision is recorded before anything is written into OutDir.
+    Save-OutWatchState
+    $marker = Write-ConfigBMarker -OutDir $OutDir -Lines @(
       "OUTPUT LIMIT EXCEEDED (config B, design §2.3)",
       "cap_bytes=$CapBytes",
       "bytes_at_detection=$bytes",
@@ -70,18 +81,23 @@ while ($true) {
       "stop_exit_code=$stopCode",
       "stopped_utc=$($state.stopped_utc)"
     )
-    Set-Content -LiteralPath (Join-Path $OutDir $script:ConfigBMarkerName) -Value $marker -Encoding UTF8
-    Write-ConfigBState $StatePath $state
+    $state.marker_written = $marker.written
+    $state.marker_error = $marker.error
+    $state.marker_moved_aside = @($marker.moved_aside)
+    Save-OutWatchState
     exit 3
   }
 
   if ($cstate -eq "true" -or $cstate -eq "error") {
-    Write-ConfigBState $StatePath $state
+    if (((Get-ConfigBNowUtc) - $lastSave).TotalSeconds -ge 10) {
+      Save-OutWatchState
+      $lastSave = Get-ConfigBNowUtc
+    }
     Start-Sleep -Seconds $PollSeconds
     continue
   }
   $state.status = "exited"
   $state.ended_utc = (Get-ConfigBNowUtc).ToString("o")
-  Write-ConfigBState $StatePath $state
+  Save-OutWatchState
   exit 0
 }

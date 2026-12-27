@@ -43,6 +43,20 @@ mutants are caught. The gate file location is not decided.
 9. Additional: `docker inspect` failures are `error`, not `missing`, and a watcher does not end on `error`. The state write is retried on file contention. `probe.sh` 10b matches `CREDENTIAL` in any case. The self-check reports a failed `docker exec` as check `C`.
 10. Decided: `--read-only` root filesystem, with tmpfs `/tmp` (256 MB) and `/home/agent` (64 MB). Reason: without it, writes outside `/out` are not bounded by the output cap. tmpfs is memory-backed and counts against the 512 MB limit. Also `--init`, as in `docker-compose.yml` (`init: true`), so `docker stop` reaches the workload and 6b stays within 5 s.
 
+## Second QA revision (2026-12-27, required items 1–3 and suggestions)
+
+1. Output marker (R1a/R1b/R1c): `output-watch.ps1` saves the state before it writes the marker, so a failed marker write
+   never leaves the state unwritten. `Write-ConfigBMarker` never throws. If anything (a read-only file, a directory, or a
+   symlink) sits at `OUTPUT_LIMIT_EXCEEDED.txt`, it is renamed aside to `OUTPUT_LIMIT_EXCEEDED.txt.blocked-<8 hex>` and the
+   marker is created with `CreateNew`. Links are never followed, so the victim file is untouched. Over-cap always exits 3.
+2. Host checks (R2-real, 3d, 8a): `ReadonlyRootfs` must be `true`. `Tmpfs` must have exactly `/tmp` (`size=256m`) and
+   `/home/agent` (`size=64m`), each with `rw`. `Privileged` must not be set (8a). Negative fixtures cover each of these.
+3. Atomic state (R3, R3b): `Write-ConfigBState` writes `<path>.tmp`, then `File.Move(tmp, path, overwrite)` with retry.
+   `Read-ConfigBState` waits while the target is absent but `.tmp` exists, so it does not return `$null` during replacement.
+4. Suggestions: 6a/7a require `^[0-9a-f]{64}$` hashes; a non-integer `grace_sec`, `budget_sec` or `cap_bytes` fails the
+   check without throwing (S2). 10b anchors the name with `^[^=]*`, so a benign value that mentions a token word passes (S3).
+5. Note: the real-container runs (R1, R2-real, E5, E7, S3, self-check) need a local Docker. Gate record: `-GatePath`.
+
 ## Open (not implemented, by instruction)
 
 - Budget source and manifest field (6c checks only that the given budget is positive and matches the watchdog record).

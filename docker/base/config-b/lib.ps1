@@ -77,13 +77,15 @@ function Test-ProcessAlive {
 
 # ── State files (watchdog and output watcher write them; the self-check reads them) ──
 
-# Move-Item -Force can collide with a reader of the same file (the self-check). Retry instead of failing.
+# The state is replaced atomically (File.Move with overwrite = MoveFileEx REPLACE_EXISTING), so a reader
+# never sees a partial file. A replacement can still collide with a reader holding the file: retry.
 function Write-ConfigBState([string]$Path, [System.Collections.IDictionary]$Data) {
-  $tmp = "$Path.tmp"
-  Set-Content -LiteralPath $tmp -Value ($Data | ConvertTo-Json -Depth 6) -Encoding UTF8
+  $full = [System.IO.Path]::GetFullPath($Path)
+  $tmp = "$full.tmp"
+  [System.IO.File]::WriteAllText($tmp, ($Data | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
   for ($i = 1; $i -le 25; $i++) {
     try {
-      Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+      [System.IO.File]::Move($tmp, $full, $true)
       return
     } catch {
       if ($i -eq 25) { throw }
@@ -92,12 +94,62 @@ function Write-ConfigBState([string]$Path, [System.Collections.IDictionary]$Data
   }
 }
 
+# Returns the state, or $null if it was never written. While a replacement is in flight (the target is
+# absent but the new content is in .tmp), it waits for the new content instead of returning $null.
 function Read-ConfigBState([string]$Path) {
-  if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+  if (-not $Path) { return $null }
+  $full = [System.IO.Path]::GetFullPath($Path)
+  $tmp = "$full.tmp"
   for ($i = 1; $i -le 25; $i++) {
-    try { return (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json) }
-    catch { if ($i -eq 25) { throw }; Start-Sleep -Milliseconds 200 }
+    if (Test-Path -LiteralPath $full -PathType Leaf) {
+      try { return (Get-Content -LiteralPath $full -Raw -ErrorAction Stop | ConvertFrom-Json) }
+      catch { if ($i -eq 25) { throw }; Start-Sleep -Milliseconds 200 }
+    } elseif (-not (Test-Path -LiteralPath $tmp -PathType Leaf)) {
+      return $null
+    } else {
+      Start-Sleep -Milliseconds 100
+    }
   }
+  return $null
+}
+
+function ConvertTo-ConfigBLong($Value) {
+  $n = [long]0
+  if ($null -ne $Value -and [long]::TryParse("$Value", [ref]$n)) { return $n }
+  return $null
+}
+
+function Test-ConfigBHexHash($Value) { return (($Value -is [string]) -and ($Value -cmatch '^[0-9a-f]{64}$')) }
+
+# Writes OUTPUT_LIMIT_EXCEEDED.txt into OutDir without following any link and without writing into anything
+# the container created at that path. Whatever is already there (a read-only file, a directory, a symbolic
+# link or a junction, dangling or not) is RENAMED aside: a rename changes the entry, it does not follow it and
+# does not delete a target. The marker is then created with CreateNew, which fails if anything is still there.
+# Never throws: the caller records the result and exits 3 regardless.
+function Write-ConfigBMarker {
+  param([Parameter(Mandatory)][string]$OutDir, [Parameter(Mandatory)][string[]]$Lines)
+  $name = $script:ConfigBMarkerName
+  $path = Join-Path $OutDir $name
+  $result = [ordered]@{ written = $false; moved_aside = @(); error = $null }
+  try {
+    # Directory enumeration lists every entry, including dangling links, without following them.
+    $existing = @(Get-ChildItem -LiteralPath $OutDir -Force -ErrorAction Stop | Where-Object { $_.Name -eq $name })
+    foreach ($e in $existing) {
+      $leaf = "$name.blocked-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+      Rename-Item -LiteralPath $e.FullName -NewName $leaf -Force -ErrorAction Stop
+      $result.moved_aside += $leaf
+    }
+    $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+      $sw = [System.IO.StreamWriter]::new($fs, [System.Text.UTF8Encoding]::new($false))
+      $sw.Write((@($Lines) -join "`n") + "`n")
+      $sw.Flush()
+    } finally { $fs.Dispose() }
+    $result.written = $true
+  } catch {
+    $result.error = $_.Exception.Message
+  }
+  return [pscustomobject]$result
 }
 
 # ── Docker ──
@@ -199,13 +251,27 @@ function Get-ConfigBHostChecks {
   $nnpGood = @($secOpts | Where-Object { $_ -match '^no-new-privileges(:true|=true)?$' }).Count
   $nnpBad = @($secOpts | Where-Object { $_ -match '^no-new-privileges' -and $_ -notmatch '^no-new-privileges(:true|=true)?$' }).Count
   $capAddCount = @($hc.CapAdd | Where-Object { $_ }).Count
-  $capOk = (@($hc.CapDrop) -contains 'ALL') -and ($capAddCount -eq 0) -and ($nnpGood -eq 1) -and ($nnpBad -eq 0)
+  $privileged = ($hc.Privileged -eq $true)
+  $capOk = (@($hc.CapDrop) -contains 'ALL') -and ($capAddCount -eq 0) -and ($nnpGood -eq 1) -and ($nnpBad -eq 0) -and (-not $privileged)
+  # 3d: read-only root filesystem; tmpfs only at /tmp (256m) and /home/agent (64m), each with rw.
+  $tmpObj = $hc.Tmpfs
+  $tmpNames = @(if ($tmpObj) { @($tmpObj.PSObject.Properties | ForEach-Object { $_.Name }) } else { @() })
+  $wantSizes = @{ '/tmp' = '256m'; '/home/agent' = '64m' }
+  $tmpOk = ($tmpNames.Count -eq 2)
+  foreach ($k in $wantSizes.Keys) {
+    $opt = [string](Get-Prop $tmpObj $k)
+    $sizeOk = ($opt -match '(^|,)size=([0-9]+[mg])(,|$)') -and ($Matches[2] -eq $wantSizes[$k])
+    $rwOk = $opt -match '(^|,)rw(,|$)'
+    if (-not ($sizeOk -and $rwOk)) { $tmpOk = $false }
+  }
+  $roOk = ($hc.ReadonlyRootfs -eq $true)
 
   $c = @()
   $c += New-ConfigBCheck "1a" "network mode is none" ($hc.NetworkMode -eq 'none') "NetworkMode=$($hc.NetworkMode)"
   $c += New-ConfigBCheck "2a" "no *_auth volume mounted" ($authVols.Count -eq 0) "auth mounts=$($authVols.Count)"
   $c += New-ConfigBCheck "3a" "/workspace is read-only and is the approved folder" $wsOk "RW=$(if ($wsM) { $wsM[0].RW } else { '(none)' }) Source=$(if ($wsM) { $wsM[0].Source } else { '(none)' })"
   $c += New-ConfigBCheck "3c" "only /workspace (ro) and /out (rw) are mounted" (($mounts.Count -eq 2) -and $wsOk -and $outOk) "mounts=$($mounts.Count), /out rw=$(if ($outM) { $outM[0].RW } else { '(none)' })"
+  $c += New-ConfigBCheck "3d" "root filesystem read-only; tmpfs only /tmp (256m) and /home/agent (64m), rw" ($roOk -and $tmpOk) "ReadonlyRootfs=$($hc.ReadonlyRootfs) tmpfs=$((@($tmpNames | ForEach-Object { "$_=" + [string](Get-Prop $tmpObj $_) })) -join ' ')"
   $c += New-ConfigBCheck "5a" "memory limit is set" ([int64]$hc.Memory -eq $Limits.MemoryBytes) "Memory=$($hc.Memory)"
   $c += New-ConfigBCheck "5b" "CPU limit is set" $cpuOk "NanoCpus=$($hc.NanoCpus) CpuQuota=$($hc.CpuQuota) CpuPeriod=$($hc.CpuPeriod)"
   $c += New-ConfigBCheck "5c" "pids limit is set" ([int64]$hc.PidsLimit -eq $Limits.PidsLimit) "PidsLimit=$($hc.PidsLimit)"
@@ -267,20 +333,25 @@ function Get-ConfigBWatchdogCheck {
   if ($null -eq $State) { return New-ConfigBCheck "6a" "watchdog registered" $false "no watchdog state file" }
   $deadlineOk = $false
   try {
-    $exp = Get-ConfigBDeadline -StartedAt (ConvertTo-ConfigBTime (Get-Prop $State 'started_utc')) `
-      -BudgetSeconds ([int](Get-Prop $State 'budget_sec')) -GraceSeconds $ExpectedGraceSeconds
-    $deadlineOk = ((ConvertTo-ConfigBTime (Get-Prop $State 'deadline_utc')) -eq $exp)
+    $budget = ConvertTo-ConfigBLong (Get-Prop $State 'budget_sec')
+    if ($null -ne $budget) {
+      $exp = Get-ConfigBDeadline -StartedAt (ConvertTo-ConfigBTime (Get-Prop $State 'started_utc')) `
+        -BudgetSeconds ([int]$budget) -GraceSeconds $ExpectedGraceSeconds
+      $deadlineOk = ((ConvertTo-ConfigBTime (Get-Prop $State 'deadline_utc')) -eq $exp)
+    }
   } catch { $deadlineOk = $false }
+  $graceOk = ((ConvertTo-ConfigBLong (Get-Prop $State 'grace_sec')) -eq $ExpectedGraceSeconds)
+  $hashesOk = (Test-ConfigBHexHash $ScriptSha256) -and (Test-ConfigBHexHash $LibSha256) -and (Test-ConfigBHexHash $SandboxLibSha256)
   $pass = ((Get-Prop $State 'container') -eq $Container) -and ((Get-Prop $State 'status') -eq 'watching') `
     -and $deadlineOk -and $ProcessAlive -and ((Get-Prop $State 'script_sha256') -eq $ScriptSha256) `
     -and ((Get-Prop $State 'lib_sha256') -eq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -eq $SandboxLibSha256) `
-    -and ([int](Get-Prop $State 'grace_sec') -eq $ExpectedGraceSeconds)
+    -and $graceOk -and $hashesOk
   return New-ConfigBCheck "6a" "watchdog registered: container, deadline = start + budget + grace, process alive, script/lib hashes" $pass `
     "container=$(Get-Prop $State 'container') status=$(Get-Prop $State 'status') deadline_ok=$deadlineOk alive=$ProcessAlive grace=$(Get-Prop $State 'grace_sec') lib_ok=$((Get-Prop $State 'lib_sha256') -eq $LibSha256)"
 }
 
 function Get-ConfigBBudgetCheck([int]$BudgetSeconds, $State) {
-  $stateBudget = [int](Get-Prop $State 'budget_sec')
+  $stateBudget = ConvertTo-ConfigBLong (Get-Prop $State 'budget_sec')
   $pass = ($BudgetSeconds -gt 0) -and ($stateBudget -eq $BudgetSeconds)
   return New-ConfigBCheck "6c" "a positive budget is given and matches the watchdog's record" $pass `
     "budget=$BudgetSeconds recorded=$stateBudget (TODO: check against the scheduler's approval record)"
@@ -293,12 +364,14 @@ function Get-ConfigBOutputCheck {
     [Parameter(Mandatory)][string]$LibSha256, [Parameter(Mandatory)][string]$SandboxLibSha256
   )
   if ($null -eq $State) { return New-ConfigBCheck "7a" "output watcher registered" $false "no output-watch state file" }
+  $hashesOk = (Test-ConfigBHexHash $ScriptSha256) -and (Test-ConfigBHexHash $LibSha256) -and (Test-ConfigBHexHash $SandboxLibSha256)
   $pass = ((Get-Prop $State 'container') -eq $Container) `
-    -and ([long](Get-Prop $State 'cap_bytes') -eq $ExpectedCapBytes) `
+    -and ((ConvertTo-ConfigBLong (Get-Prop $State 'cap_bytes')) -eq $ExpectedCapBytes) `
     -and ((Get-HostPathKey "$(Get-Prop $State 'out_dir')") -eq (Get-HostPathKey $OutDir)) `
     -and ((Get-Prop $State 'status') -eq 'watching') -and $ProcessAlive `
     -and ((Get-Prop $State 'script_sha256') -eq $ScriptSha256) `
-    -and ((Get-Prop $State 'lib_sha256') -eq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -eq $SandboxLibSha256)
+    -and ((Get-Prop $State 'lib_sha256') -eq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -eq $SandboxLibSha256) `
+    -and $hashesOk
   return New-ConfigBCheck "7a" "output watcher registered: container, cap = approved value, folder, status, process alive, script/lib hashes" $pass `
     "container=$(Get-Prop $State 'container') cap=$(Get-Prop $State 'cap_bytes') status=$(Get-Prop $State 'status') alive=$ProcessAlive"
 }

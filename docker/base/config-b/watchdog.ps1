@@ -66,6 +66,6 @@ while ($true) {
     Write-ConfigBState $StatePath $state
     exit 124
   }
-  Write-ConfigBState $StatePath $state
+  # Nothing changes between polls, so the state is not rewritten here (it is written on exit and on error).
   Start-Sleep -Seconds $PollSeconds
 }

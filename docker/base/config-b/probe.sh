@@ -50,4 +50,4 @@ p nonewprivs "$(grep '^NoNewPrivs' /proc/self/status | awk '{print $2}')"
 p uid "$(id -u)"
 
 # 10b: no API-key-like variables: names with a key, token, secret or credential part, in any case
-p env_secret_count "$(env | grep -ciE '(_api_key|_token|_secret|credential)[^=]*=' || true)"
+p env_secret_count "$(env | grep -ciE '^[^=]*(_api_key|_token|_secret|credential)[^=]*=' || true)"
