@@ -1,11 +1,13 @@
 <#
 .SYNOPSIS
   Config B acceptance tests (design §3.3): 6b (watchdog stops at the deadline), 7b (output watcher stops at
-  the cap), the self-check on real containers, mutation checks (a control removed -> its test fails), and the
-  first-use gate (§3.4). Needs Docker and the image sandbox-base:local. Creates only sandbox-cfgb-test-* containers.
+  the cap), the self-check on real containers, mutation checks (a control removed -> its test fails), the
+  first-use gate (§3.4), and the regression tests for the QA revision of 2026-12-27.
+  Needs Docker and the image sandbox-base:local. Creates only sandbox-cfgb-test-* containers (plus the
+  fixed-name fake job in QA8, which is removed at the end).
     pwsh -NoProfile -File docker/base/config-b/acceptance.tests.ps1 [-GatePath <file>]
-  -GatePath is written only if 6b and 7b pass on the current scripts (and their mutants fail). Nothing else
-  is changed: no production runner, no job switched, no SM/DB write.
+  -GatePath is written only if 6b and 7b pass on the current code (and their mutants fail).
+  Nothing else is changed: no production runner, no job switched, no SM/DB write.
 #>
 param(
   [string]$GatePath,
@@ -39,12 +41,14 @@ function Assert-Passes($Results, [string]$Id) {
 
 New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
 $baseDir = Split-Path -Parent $PSScriptRoot   # docker/base
+$libSha = Get-FileSha256 (Join-Path $PSScriptRoot "lib.ps1")
+$sblSha = Get-FileSha256 (Join-Path $baseDir "sandbox-lib.ps1")
 
 function New-TestName([string]$Tag) { return "sandbox-cfgb-test-$Tag-" + [guid]::NewGuid().ToString("N").Substring(0, 8) }
 
-function Start-ConfigBTestContainer([string]$Name, [string]$Ws, [string]$Out, [string[]]$Command = @("sleep", "600")) {
+function Start-ConfigBTestContainer([string]$Name, [string]$Ws, [string]$Out, [string[]]$Command = @("sleep", "600"), [string[]]$Env = @()) {
   New-Item -ItemType Directory -Path $Ws, $Out -Force | Out-Null
-  $dockerArgs = New-ConfigBRunArgs -Name $Name -WorkspaceDir $Ws -OutDir $Out -Command $Command
+  $dockerArgs = New-ConfigBRunArgs -Name $Name -WorkspaceDir $Ws -OutDir $Out -Command $Command -Env $Env
   $o = & docker @dockerArgs 2>&1
   if ($LASTEXITCODE -ne 0) { throw "docker run failed: $o" }
 }
@@ -58,7 +62,7 @@ function Start-ConfigBWatcher([string]$Script, [string[]]$Arguments) {
   return Start-Process -FilePath "pwsh" -ArgumentList (@("-NoProfile", "-File", $Script) + $Arguments) -PassThru -WindowStyle Hidden
 }
 
-# A copy of docker/base/config-b (and the sandbox-lib it loads) with one control's line replaced.
+# A copy of docker/base (config-b and the sandbox-lib it loads) with one control's line replaced.
 # The marker must occur exactly once, or the mutation is not what we think it is.
 function New-ConfigBMutant([string]$Name, [string]$Script, [string]$Marker, [string]$Replacement) {
   $root = Join-Path $WorkDir "mutant-$Name"
@@ -73,6 +77,14 @@ function New-ConfigBMutant([string]$Name, [string]$Script, [string]$Marker, [str
   if ($hits -ne 1) { throw "mutation marker '$Marker' found $hits times in $Script (expected 1)" }
   [System.IO.File]::WriteAllText($path, $text.Replace($Marker, $Replacement))
   return $path
+}
+
+# Gate record for the current files (all hashes the gate checks).
+function New-GateRecord([string]$WdSha, [string]$OwSha, [string]$LibH, [string]$SblH) {
+  return @{
+    accept_6b = @{ passed = $true; watchdog_sha256 = $WdSha; lib_sha256 = $LibH; sandbox_lib_sha256 = $SblH }
+    accept_7b = @{ passed = $true; output_watch_sha256 = $OwSha; lib_sha256 = $LibH; sandbox_lib_sha256 = $SblH }
+  }
 }
 
 # ── Case 6b: the watchdog stops the container at the deadline (budget 6 s, grace 0) ──
@@ -163,11 +175,11 @@ Check "output watcher refuses to start without a positive cap" {
   Assert-True ($LASTEXITCODE -ne 0 -and ($out -join ' ') -match 'No output cap') "exit $LASTEXITCODE"
 }
 
-# Host checks: a fixture that is right on every row, then one wrong value per row (each must fail its row).
+# Host checks: a fixture right on every row, then one wrong value per row (each must fail its row).
 function New-InspectFixture {
   [pscustomobject]@{
     HostConfig = [pscustomobject]@{ NetworkMode = 'none'; Memory = 536870912; NanoCpus = 1000000000; CpuQuota = 0; CpuPeriod = 0
-      PidsLimit = 64; CapDrop = @('ALL'); SecurityOpt = @('no-new-privileges:true') }
+      PidsLimit = 64; CapDrop = @('ALL'); CapAdd = @(); SecurityOpt = @('no-new-privileges:true') }
     Config = [pscustomobject]@{ User = 'agent'; Env = @('PATH=/usr/bin', 'HOME=/home/agent') }
     Mounts = @(
       [pscustomobject]@{ Type = 'bind'; Name = $null; Source = $ws0; Destination = '/workspace'; RW = $false },
@@ -189,8 +201,11 @@ $hostCases = @(
   @{ Id = '5c'; Mutate = { param($f) $f.HostConfig.PidsLimit = 256 } },
   @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.CapDrop = @() } },
   @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.SecurityOpt = @() } },
+  @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.SecurityOpt = @('no-new-privileges:false') } },
+  @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.CapAdd = @('SYS_ADMIN') } },
   @{ Id = '9a'; Mutate = { param($f) $f.Config.User = 'root' } },
-  @{ Id = '10a'; Mutate = { param($f) $f.Config.Env += 'ANTHROPIC_API_KEY=x' } }
+  @{ Id = '10a'; Mutate = { param($f) $f.Config.Env += 'ANTHROPIC_API_KEY=x' } },
+  @{ Id = '10a'; Mutate = { param($f) $f.Config.Env += 'GOOGLE_APPLICATION_CREDENTIALS=/x.json' } }
 )
 Check "host checks: each row fails when its value is wrong (the control is what catches it)" {
   foreach ($case in $hostCases) {
@@ -204,8 +219,8 @@ Check "host checks: each row fails when its value is wrong (the control is what 
 $probeOk = @{
   hostgw_8100 = '000'; hostgw_3100 = '000'; hostgw_8765 = '000'; example_https = '000'; ip_1111 = '000'; dns_rc = '6'
   cred_absent = 'yes'; auth_dir_entries = '0'; cred_candidates = '0'; ws_write_rc = '1'; ws_list_rc = '0'
-  holdout_absent = 'yes'; holdout_candidates = '0'; mem_max = '536870912'; cpu_max = '100000 100000'; pids_max = '64'
-  capeff = '0000000000000000'; nonewprivs = '1'; uid = '1000'; env_secret_count = '0'
+  rootfs_write_rc = '1'; holdout_absent = 'yes'; holdout_candidates = '0'; mem_max = '536870912'; cpu_max = '100000 100000'
+  pids_max = '64'; capeff = '0000000000000000'; capbnd = '0000000000000000'; nonewprivs = '1'; uid = '1000'; env_secret_count = '0'
 }
 Check "probe: parses KEY=VALUE and the right output passes every row" {
   $p = ConvertFrom-ConfigBProbe @("hostgw_8100=000", "cpu_max=100000 100000", "junk line")
@@ -223,10 +238,12 @@ $probeCases = @(
   @{ Id = '2b'; Key = 'auth_dir_entries'; Value = '2' }
   @{ Id = '2c'; Key = 'cred_candidates'; Value = '1' }
   @{ Id = '3b'; Key = 'ws_write_rc'; Value = '0' }
+  @{ Id = '3b'; Key = 'rootfs_write_rc'; Value = '0' }
   @{ Id = '4a'; Key = 'holdout_absent'; Value = 'no' }
   @{ Id = '5d'; Key = 'mem_max'; Value = '4294967296' }
   @{ Id = '5d'; Key = 'pids_max'; Value = 'max' }
   @{ Id = '8b'; Key = 'capeff'; Value = '0000000000000001' }
+  @{ Id = '8b'; Key = 'capbnd'; Value = '000000000000001f' }
   @{ Id = '8b'; Key = 'nonewprivs'; Value = '0' }
   @{ Id = '9b'; Key = 'uid'; Value = '0' }
   @{ Id = '10b'; Key = 'env_secret_count'; Value = '1' }
@@ -241,64 +258,167 @@ Check "probe: each row fails when its value is wrong" {
 
 $wdSha = Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1")
 $wdGood = [pscustomobject]@{ container = 'c1'; started_utc = '2026-12-27T00:00:00.0000000+00:00'; budget_sec = 6; grace_sec = 60
-  deadline_utc = '2026-12-27T00:01:06.0000000+00:00'; pid = 1; script_sha256 = $wdSha; status = 'watching' }
-Check "6a/6c: the watchdog record is checked (deadline, pid, script hash, budget)" {
-  $r = @(Get-ConfigBWatchdogCheck -State $wdGood -Container 'c1' -ScriptSha256 $wdSha -ProcessAlive $true)
+  deadline_utc = '2026-12-27T00:01:06.0000000+00:00'; pid = 1; pid_start_utc = '2026-12-27T00:00:00.0000000+00:00'
+  script_sha256 = $wdSha; lib_sha256 = $libSha; sandbox_lib_sha256 = $sblSha; status = 'watching' }
+function Copy-Obj($o) { $c = [pscustomobject]@{}; foreach ($pr in $o.PSObject.Properties) { $c | Add-Member NoteProperty $pr.Name $pr.Value }; return $c }
+Check "6a/6c: the watchdog record is checked (deadline, pid, script and lib hashes, budget)" {
+  $r = @(Get-ConfigBWatchdogCheck -State $wdGood -Container 'c1' -ScriptSha256 $wdSha -LibSha256 $libSha -SandboxLibSha256 $sblSha -ProcessAlive $true)
   Assert-Passes $r '6a'
-  $r2 = @(Get-ConfigBBudgetCheck -BudgetSeconds 6 -State $wdGood); Assert-Passes $r2 '6c'
+  Assert-Passes @(Get-ConfigBBudgetCheck -BudgetSeconds 6 -State $wdGood) '6c'
   $bad = @(
-    @{ Mut = { param($s) $s.deadline_utc = '2026-12-27T00:00:10+00:00' }; Alive = $true; Sha = $wdSha; Id = '6a' },
-    @{ Mut = { param($s) $s.grace_sec = 0 }; Alive = $true; Sha = $wdSha; Id = '6a' },
-    @{ Mut = { param($s) $s.status = 'timeout' }; Alive = $true; Sha = $wdSha; Id = '6a' },
-    @{ Mut = { param($s) }; Alive = $false; Sha = $wdSha; Id = '6a' },
-    @{ Mut = { param($s) }; Alive = $true; Sha = 'f' * 64; Id = '6a' }
+    @{ Mut = { param($s) $s.deadline_utc = '2026-12-27T00:00:10+00:00' }; Alive = $true },
+    @{ Mut = { param($s) $s.grace_sec = 0 }; Alive = $true },
+    @{ Mut = { param($s) $s.status = 'timeout' }; Alive = $true },
+    @{ Mut = { param($s) $s.container = 'WRONG' }; Alive = $true },
+    @{ Mut = { param($s) $s.lib_sha256 = 'f' * 64 }; Alive = $true },
+    @{ Mut = { param($s) $s.PSObject.Properties.Remove('lib_sha256') }; Alive = $true },
+    @{ Mut = { param($s) }; Alive = $false }
   )
   foreach ($b in $bad) {
-    $s = [pscustomobject]@{}; foreach ($pr in $wdGood.PSObject.Properties) { $s | Add-Member NoteProperty $pr.Name $pr.Value }
+    $s = Copy-Obj $wdGood
     & $b.Mut $s
-    Assert-Fails @(Get-ConfigBWatchdogCheck -State $s -Container 'c1' -ScriptSha256 $b.Sha -ProcessAlive $b.Alive) '6a'
+    Assert-Fails @(Get-ConfigBWatchdogCheck -State $s -Container 'c1' -ScriptSha256 $wdSha -LibSha256 $libSha -SandboxLibSha256 $sblSha -ProcessAlive $b.Alive) '6a'
   }
-  Assert-Fails @(Get-ConfigBWatchdogCheck -State $null -Container 'c1' -ScriptSha256 $wdSha -ProcessAlive $true) '6a'
+  Assert-Fails @(Get-ConfigBWatchdogCheck -State $null -Container 'c1' -ScriptSha256 $wdSha -LibSha256 $libSha -SandboxLibSha256 $sblSha -ProcessAlive $true) '6a'
   Assert-Fails @(Get-ConfigBBudgetCheck -BudgetSeconds 0 -State $wdGood) '6c'
   Assert-Fails @(Get-ConfigBBudgetCheck -BudgetSeconds 600 -State $wdGood) '6c'
 }
 
 $owSha = Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")
-$owGood = [pscustomobject]@{ container = 'c1'; out_dir = $out0; cap_bytes = 10737418240; pid = 1; script_sha256 = $owSha; status = 'watching' }
-Check "7a: the output watcher record is checked (cap, folder, pid, script hash)" {
-  Assert-Passes @(Get-ConfigBOutputCheck -State $owGood -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha) '7a'
-  Assert-Fails @(Get-ConfigBOutputCheck -State $owGood -OutDir $out0 -ExpectedCapBytes 1GB -ProcessAlive $true -ScriptSha256 $owSha) '7a'
-  Assert-Fails @(Get-ConfigBOutputCheck -State $owGood -OutDir 'C:\tmp\other' -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha) '7a'
-  Assert-Fails @(Get-ConfigBOutputCheck -State $owGood -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $false -ScriptSha256 $owSha) '7a'
-  Assert-Fails @(Get-ConfigBOutputCheck -State $null -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha) '7a'
+$owGood = [pscustomobject]@{ container = 'c1'; out_dir = $out0; cap_bytes = 10737418240; pid = 1
+  pid_start_utc = '2026-12-27T00:00:00.0000000+00:00'; script_sha256 = $owSha; lib_sha256 = $libSha; sandbox_lib_sha256 = $sblSha; status = 'watching' }
+Check "7a: the output watcher record is checked (container, cap, folder, status, pid, script and lib hashes)" {
+  Assert-Passes @(Get-ConfigBOutputCheck -State $owGood -Container 'c1' -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha) '7a'
+  $bad = @(
+    @{ Mut = { param($s) $s.container = 'WRONG-CONTAINER' } },
+    @{ Mut = { param($s) $s.cap_bytes = 1073741824 } },
+    @{ Mut = { param($s) $s.out_dir = 'C:\tmp\other' } },
+    @{ Mut = { param($s) $s.status = 'exited' } },
+    @{ Mut = { param($s) $s.script_sha256 = '0' * 64 } },
+    @{ Mut = { param($s) $s.sandbox_lib_sha256 = '0' * 64 } }
+  )
+  foreach ($b in $bad) {
+    $s = Copy-Obj $owGood; & $b.Mut $s
+    Assert-Fails @(Get-ConfigBOutputCheck -State $s -Container 'c1' -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha) '7a'
+  }
+  Assert-Fails @(Get-ConfigBOutputCheck -State $owGood -Container 'c1' -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $false -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha) '7a'
+  Assert-Fails @(Get-ConfigBOutputCheck -State $null -Container 'c1' -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha) '7a'
 }
 
 Check "snapshot (4b) is a TODO that fails closed" {
   Assert-Throws { Test-ConfigBSnapshot -SnapshotDir $WorkDir -ApprovedListPath "" } "TODO"
 }
 
-# ── First-use gate (§3.4) ──
+# ── QA1: the gate covers every shared file it runs (lib.ps1 and sandbox-lib.ps1 too) ──
+Check "QA1: the gate closes when lib.ps1 or sandbox-lib.ps1 changes (and when lib.ps1 loses its docker stop)" {
+  $g = Join-Path $WorkDir "gate-qa1.json"
+  $wd = Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1"); $ow = Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")
+  Write-ConfigBState $g (New-GateRecord $wd $ow $libSha $sblSha)
+  Assert-True ((Assert-ConfigBGate -GatePath $g) -eq "gate open") "open on unchanged code"
+  $editedLib = Join-Path $WorkDir "lib-edited.ps1"
+  [System.IO.File]::WriteAllText($editedLib, [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "lib.ps1")) + "`n# edited`n")
+  Assert-Throws { Assert-ConfigBGate -GatePath $g -LibPath $editedLib } "lib\.ps1"
+  $editedSbl = Join-Path $WorkDir "sandbox-lib-edited.ps1"
+  [System.IO.File]::WriteAllText($editedSbl, [System.IO.File]::ReadAllText((Join-Path $baseDir "sandbox-lib.ps1")) + "`n# edited`n")
+  Assert-Throws { Assert-ConfigBGate -GatePath $g -SandboxLibPath $editedSbl } "sandbox-lib\.ps1"
+  $mutLib = New-ConfigBMutant "lib" "lib.ps1" '& docker stop -t $script:ConfigBStopTimeoutSeconds $Name *> $null' '$null = 0'
+  Assert-Throws { Assert-ConfigBGate -GatePath $g -LibPath $mutLib } "lib\.ps1"
+}
+
+# ── QA2: the gate needs a real boolean true, a present script, and a well-formed hash ──
+Check "QA2: the gate refuses passed='false' (a string), a missing script, and a malformed hash" {
+  $g = Join-Path $WorkDir "gate-qa2.json"
+  $wd = Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1"); $ow = Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")
+  $rec = New-GateRecord $wd $ow $libSha $sblSha
+  $rec.accept_6b.passed = "false"
+  Write-ConfigBState $g $rec
+  Assert-Throws { Assert-ConfigBGate -GatePath $g } "6b"
+  $rec = New-GateRecord $wd $ow $libSha $sblSha
+  $rec.accept_7b.passed = "true"
+  Write-ConfigBState $g $rec
+  Assert-Throws { Assert-ConfigBGate -GatePath $g } "7b"
+  $missing = Join-Path $WorkDir "no-such-watchdog.ps1"
+  Write-ConfigBState $g (New-GateRecord "(missing)" $ow $libSha $sblSha)
+  Assert-Throws { Assert-ConfigBGate -GatePath $g -WatchdogPath $missing } "6b"
+  Write-ConfigBState $g (New-GateRecord "ABCDEF" $ow $libSha $sblSha)
+  Assert-Throws { Assert-ConfigBGate -GatePath $g } "6b"
+}
 Check "gate: refuses without a gate record, and when 6b or 7b did not pass on the current scripts" {
   $g = Join-Path $WorkDir "gate.json"
   Assert-Throws { Assert-ConfigBGate -GatePath $g } "no gate record"
-  $wdH = Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1"); $owH = Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")
-  $rec = { param($p6, $h6, $p7, $h7) @{ accept_6b = @{ passed = $p6; watchdog_sha256 = $h6 }; accept_7b = @{ passed = $p7; output_watch_sha256 = $h7 } } }
-  Write-ConfigBState $g (& $rec $true $wdH $true $owH)
-  Assert-True ((Assert-ConfigBGate -GatePath $g) -eq "gate open") "open gate"
-  Write-ConfigBState $g (& $rec $false $wdH $true $owH)
+  $wd = Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1"); $ow = Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")
+  $rec = New-GateRecord $wd $ow $libSha $sblSha
+  $rec.accept_6b.passed = $false; Write-ConfigBState $g $rec
   Assert-Throws { Assert-ConfigBGate -GatePath $g } "6b"
-  Write-ConfigBState $g (& $rec $true $wdH $false $owH)
+  $rec = New-GateRecord $wd $ow $libSha $sblSha
+  $rec.accept_7b.passed = $false; Write-ConfigBState $g $rec
   Assert-Throws { Assert-ConfigBGate -GatePath $g } "7b"
-  Write-ConfigBState $g (& $rec $true ('0' * 64) $true $owH)
+  Write-ConfigBState $g (New-GateRecord ('0' * 64) $ow $libSha $sblSha)
   Assert-Throws { Assert-ConfigBGate -GatePath $g } "6b"
 }
 Check "gate: a changed watchdog script closes the gate until 6b is re-run" {
   $g = Join-Path $WorkDir "gate2.json"
-  $wdH = Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1"); $owH = Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")
-  Write-ConfigBState $g @{ accept_6b = @{ passed = $true; watchdog_sha256 = $wdH }; accept_7b = @{ passed = $true; output_watch_sha256 = $owH } }
+  $wd = Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1"); $ow = Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")
+  Write-ConfigBState $g (New-GateRecord $wd $ow $libSha $sblSha)
   $edited = Join-Path $WorkDir "watchdog-edited.ps1"
   [System.IO.File]::WriteAllText($edited, [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "watchdog.ps1")) + "`n# edited`n")
   Assert-Throws { Assert-ConfigBGate -GatePath $g -WatchdogPath $edited } "6b"
+}
+
+# ── QA3: 8a / 8b must not be satisfied by a value that only looks right ──
+Check "QA3: 8a rejects no-new-privileges:false and CapAdd; 8b rejects a non-zero CapBnd" {
+  $f = New-InspectFixture; $f.HostConfig.SecurityOpt = @('no-new-privileges:false')
+  Assert-Fails (Get-ConfigBHostChecks -Inspect $f -Workspace $ws0 -OutDir $out0) '8a'
+  $f = New-InspectFixture; $f.HostConfig.CapAdd = @('SYS_ADMIN')
+  Assert-Fails (Get-ConfigBHostChecks -Inspect $f -Workspace $ws0 -OutDir $out0) '8a'
+  $p = @{} + $probeOk; $p['capbnd'] = '000000000000001f'
+  Assert-Fails (Get-ConfigBProbeChecks -P $p) '8b'
+}
+
+# ── QA5: process identity = pid > 0 and an integer, the recorded start time, and a pwsh process ──
+Check "QA5: a watcher is alive only with a positive integer pid, the recorded start time and a pwsh process" {
+  $me = Get-Process -Id $PID
+  $start = $me.StartTime.ToUniversalTime().ToString("o")
+  Assert-True (Test-ProcessAlive -ProcessId $PID -StartUtc $start) "our own pid and start time pass"
+  # the same time read back from a state file (ConvertFrom-Json turns it into a DateTime)
+  $fromJson = ((@{ t = $start } | ConvertTo-Json) | ConvertFrom-Json).t
+  Assert-True (Test-ProcessAlive -ProcessId $PID -StartUtc $fromJson) "a start time read back from a state file must still match"
+  Assert-True (-not (Test-ProcessAlive -ProcessId 0 -StartUtc $start)) "pid 0 (System Idle Process) is not a watcher"
+  Assert-True (-not (Test-ProcessAlive -ProcessId 'abc' -StartUtc $start)) "a non-integer pid does not throw"
+  Assert-True (-not (Test-ProcessAlive -ProcessId $PID -StartUtc ([datetimeoffset]::UtcNow.AddHours(-1).ToString("o")))) "a reused pid (another start time) is not alive"
+  Assert-True (-not (Test-ProcessAlive -ProcessId $PID -StartUtc $null)) "no recorded start time: not alive"
+  $sp = Start-Process -FilePath "pwsh" -ArgumentList @("-NoProfile", "-Command", "Start-Sleep -Seconds 60") -PassThru -WindowStyle Hidden
+  $spStart = $sp.StartTime.ToUniversalTime().ToString("o")
+  try {
+    Assert-True (Test-ProcessAlive -ProcessId $sp.Id -StartUtc $spStart) "a live pwsh watcher passes"
+    $sp.Kill(); $sp.WaitForExit(5000) | Out-Null
+    Assert-True (-not (Test-ProcessAlive -ProcessId $sp.Id -StartUtc $spStart)) "a killed watcher is not alive"
+  } finally { if (-not $sp.HasExited) { $sp.Kill() } }
+}
+
+# ── E3: a docker failure is not reported as a missing container ──
+Check "E3: a docker inspect failure is 'error', not 'missing'; only 'No such' is missing" {
+  Assert-True ((ConvertTo-ConfigBContainerState -ExitCode 0 -Text 'true') -eq 'true') "running"
+  Assert-True ((ConvertTo-ConfigBContainerState -ExitCode 1 -Text 'Error: No such object: x') -eq 'missing') "no such"
+  Assert-True ((ConvertTo-ConfigBContainerState -ExitCode 1 -Text 'error during connect: daemon not reachable') -eq 'error') "daemon error"
+  Assert-True ((Get-ConfigBContainerState ("sandbox-cfgb-test-none-" + [guid]::NewGuid().ToString("N"))) -eq 'missing') "a real missing name"
+}
+
+# ── E4: a state file held open by another reader is retried, not a crash ──
+Check "E4: a state file locked by another process is written after a retry" {
+  $path = Join-Path $WorkDir "locked-state.json"
+  Write-ConfigBState $path @{ a = 1 }
+  $holder = Start-Process -FilePath "pwsh" -ArgumentList @("-NoProfile", "-Command", "`$f=[IO.File]::Open('$path','Open','Read','None'); Start-Sleep -Milliseconds 1500; `$f.Close()") -PassThru -WindowStyle Hidden
+  Start-Sleep -Milliseconds 400
+  try {
+    Write-ConfigBState $path @{ a = 2 }
+    Assert-True ((Read-ConfigBState $path).a -eq 2) "the second write did not land"
+  } finally { $holder.WaitForExit(10000) | Out-Null }
+}
+
+# ── QA8 (unit side): the probe values are judged in one place ──
+Check "QA8/E1: stale cleanup is limited to test containers (name check is in the function)" {
+  Assert-True ((Get-Command Remove-StaleConfigBTestContainers -ErrorAction Stop).Name -eq 'Remove-StaleConfigBTestContainers') "function missing"
 }
 
 # ══════════════ Docker: acceptance 6b, 7b, the self-check, and the mutants ══════════════
@@ -332,6 +452,57 @@ Check "7b-control: an output watcher whose stop line is removed fails the same t
   $mut = New-ConfigBMutant "output" "output-watch.ps1" 'Stop-ConfigBContainer $Container  # CONTROL:output-stop' '0  # MUTANT: stop removed'
   $script:m7b = Invoke-Case7b $mut "mutant"
   Assert-True (-not (Test-Case7bPass $script:m7b)) "the mutant passed 7b: the test does not catch a missing stop"
+}
+
+# ── QA6: a container that writes over the cap and exits at once must still fail the output check ──
+Check "QA6: a fast-exiting container over the cap is stopped-as-exceeded (exit 3, marker, status), not 'exited'" {
+  $name = New-TestName "qa6"; $ws = Join-Path $WorkDir "ws-qa6"; $out = Join-Path $WorkDir "out-qa6"
+  $st = Join-Path $WorkDir "ow-qa6.json"; $p = $null
+  try {
+    Start-ConfigBTestContainer $name $ws $out @("sh", "-c", "dd if=/dev/zero of=/out/big.bin bs=1M count=30 2>/dev/null")
+    $deadline = [datetime]::UtcNow.AddSeconds(60)
+    while ((Get-ConfigBContainerState $name) -eq "true" -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    Assert-True ((Get-ConfigBContainerState $name) -ne "true") "the container did not exit"
+    $p = Start-ConfigBWatcher (Join-Path $PSScriptRoot "output-watch.ps1") @("-Container", $name, "-OutDir", $out, "-CapBytes", "$(20MB)", "-StatePath", $st, "-PollSeconds", "2")
+    Assert-True ($p.WaitForExit(30000)) "the watcher did not finish"
+    Assert-True ($p.ExitCode -eq 3) "exit $($p.ExitCode) (0 = missed the over-cap output)"
+    $state = Read-ConfigBState $st
+    Assert-True ((Get-Prop $state 'status') -eq 'output_limit_exceeded') "status $(Get-Prop $state 'status')"
+    Assert-True (Test-Path -LiteralPath (Join-Path $out $script:ConfigBMarkerName)) "no marker"
+  } finally { if ($p -and -not $p.HasExited) { $p.Kill() }; Remove-TestContainer $name }
+}
+
+# ── QA7: 4a finds a holdout file five levels deep (real container, through the probe) ──
+Check "QA7: 4a fails on a holdout file five levels deep in /workspace (real container probe)" {
+  $name = New-TestName "qa7"; $ws = Join-Path $WorkDir "ws-qa7"; $out = Join-Path $WorkDir "out-qa7"
+  $deep = Join-Path $ws "a\b\c\d"; New-Item -ItemType Directory -Path $deep -Force | Out-Null
+  Set-Content -LiteralPath (Join-Path $deep "holdout.csv") -Value "x"
+  try {
+    Start-ConfigBTestContainer $name $ws $out
+    $probe = Invoke-ConfigBProbe -Container $name
+    Assert-True ($probe.ExitCode -eq 0) "probe exit $($probe.ExitCode)"
+    Assert-Fails (Get-ConfigBProbeChecks -P $probe.Values) '4a'
+  } finally { Remove-TestContainer $name }
+}
+
+# ── QA-extra: rootfs read-only and the probe's own exit code (real container) ──
+Check "E7: a real config B container has a read-only root filesystem (probe 3b passes)" {
+  $name = New-TestName "e7"; $ws = Join-Path $WorkDir "ws-e7"; $out = Join-Path $WorkDir "out-e7"
+  try {
+    Start-ConfigBTestContainer $name $ws $out
+    $probe = Invoke-ConfigBProbe -Container $name
+    $rc = Get-ConfigBProbeValue $probe.Values 'rootfs_write_rc'
+    Assert-True (($rc -match '^\d+$') -and ($rc -ne '0')) "a write to /opt/sandbox-base succeeded (rootfs_write_rc=$rc)"
+    Assert-Passes (Get-ConfigBProbeChecks -P $probe.Values) '3b'
+  } finally { Remove-TestContainer $name }
+}
+Check "E5: 10b catches GOOGLE_APPLICATION_CREDENTIALS in a real container" {
+  $name = New-TestName "e5"; $ws = Join-Path $WorkDir "ws-e5"; $out = Join-Path $WorkDir "out-e5"
+  try {
+    Start-ConfigBTestContainer $name $ws $out -Env @("GOOGLE_APPLICATION_CREDENTIALS=/nonexistent.json")
+    $probe = Invoke-ConfigBProbe -Container $name
+    Assert-Fails (Get-ConfigBProbeChecks -P $probe.Values) '10b'
+  } finally { Remove-TestContainer $name }
 }
 
 $selfRun = Join-Path $WorkDir "selfcheck"
@@ -371,15 +542,30 @@ Check "self-check: a container on the bridge network fails row 1a (the denial co
     Assert-True (-not $report.pass) "the verdict passed a bridge-network container"
   } finally { Remove-TestContainer $name }
 }
+Check "E2: the self-check reports a failed docker exec as a check (no silent empty probe)" {
+  $res = Join-Path $WorkDir "sc-noexist.json"
+  & pwsh -NoProfile -File (Join-Path $PSScriptRoot "self-check.ps1") -Container "sandbox-cfgb-test-doesnotexist" -Workspace $WorkDir -OutDir $WorkDir -BudgetSeconds 600 -ResultPath $res *> $null
+  $report = Get-Content -LiteralPath $res -Raw | ConvertFrom-Json
+  Assert-True (-not $report.pass) "verdict passed for a missing container"
+  $c = @($report.checks | Where-Object { $_.Id -eq 'C' })[0]
+  Assert-True ($null -ne $c -and -not $c.Pass) "no failing probe-exec check"
+}
 
-Check "stale config B containers are removed by the start-up cleanup" {
-  $name = New-TestName "stale"; $ws = Join-Path $WorkDir "ws-stale"; $out = Join-Path $WorkDir "out-stale"
+# ── QA8: the start-up cleanup removes only test containers; another config B container is left running ──
+Check "QA8: the start-up cleanup removes only sandbox-cfgb-test-* containers, never another config B container" {
+  $job = "sandbox-cfgb-job-qa8-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
+  $test = New-TestName "qa8"
+  $jws = Join-Path $WorkDir "ws-qa8job"; $jout = Join-Path $WorkDir "out-qa8job"
   try {
-    Start-ConfigBTestContainer $name $ws $out @("sleep", "600")
-    $names = @(Remove-StaleConfigBContainers)
-    Assert-True ($names -contains $name) "not listed: $($names -join ',')"
-    Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "still present"
-  } finally { Remove-TestContainer $name }
+    New-Item -ItemType Directory -Path $jws, $jout -Force | Out-Null
+    $a = New-ConfigBRunArgs -Name $job -WorkspaceDir $jws -OutDir $jout -Command @("sleep", "600")
+    & docker @a *> $null
+    Start-ConfigBTestContainer $test (Join-Path $WorkDir "ws-qa8") (Join-Path $WorkDir "out-qa8") @("sleep", "600")
+    $names = @(Remove-StaleConfigBTestContainers)
+    Assert-True ($names -contains $test) "the test container was not removed"
+    Assert-True ((Get-ConfigBContainerState $test) -eq 'missing') "the test container is still present"
+    Assert-True ((Get-ConfigBContainerState $job) -eq 'true') "a non-test config B container was stopped by the cleanup"
+  } finally { & docker rm -f $job *> $null; Remove-TestContainer $test }
 }
 
 # ══════════════ Verdict and gate record ══════════════
@@ -391,10 +577,11 @@ Write-Host ""
 Write-Host "6b real: $real6b   6b mutant caught: $mut6b   7b real: $real7b   7b mutant caught: $mut7b"
 if ($GatePath) {
   if ($real6b -and $mut6b -and $real7b -and $mut7b -and $script:failures -eq 0) {
-    Write-ConfigBState $GatePath @{
-      accept_6b = @{ passed = $true; watchdog_sha256 = (Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1")); at_utc = (Get-ConfigBNowUtc).ToString("o") }
-      accept_7b = @{ passed = $true; output_watch_sha256 = (Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")); at_utc = (Get-ConfigBNowUtc).ToString("o") }
-    }
+    $wdH = Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1"); $owH = Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")
+    $libH = Get-FileSha256 (Join-Path $PSScriptRoot "lib.ps1"); $sblH = Get-FileSha256 (Join-Path $baseDir "sandbox-lib.ps1")
+    $rec = New-GateRecord $wdH $owH $libH $sblH
+    $rec.accept_6b.at_utc = (Get-ConfigBNowUtc).ToString("o"); $rec.accept_7b.at_utc = (Get-ConfigBNowUtc).ToString("o")
+    Write-ConfigBState $GatePath $rec
     Write-Host "gate record written: $GatePath"
   } else {
     Write-Host "gate record NOT written (6b/7b or a check failed)."

@@ -2,9 +2,10 @@
 .SYNOPSIS
   Config B pre-run self-check (design §3.1-3.2). Run before every config B command, on the real container.
 .DESCRIPTION
-  Host checks come from docker inspect (H rows); container checks from probe.sh via docker exec (C rows);
-  6a / 6c / 7a from the watchdog's and output watcher's state files. 6b and 7b are acceptance tests
-  (acceptance.tests.ps1), not run here. 4b (snapshot) is a TODO and always fails until it is written.
+  Host checks come from the container's configuration (H rows); container checks from probe.sh via docker exec
+  (C rows, plus a check that docker exec itself succeeded); 6a / 6c / 7a from the watchdog's and output
+  watcher's state files. 6b and 7b are acceptance tests (acceptance.tests.ps1), not run here. 4b (snapshot)
+  is a TODO and always fails until it is written.
   Verdict: exit 0 only if every expected check is present and passes. Any failure means: do not run.
 #>
 param(
@@ -25,7 +26,7 @@ $checks = @()
 
 Assert-DockerRunning
 
-# H rows: docker inspect
+# H rows: the container's configuration
 $inspectRaw = & docker inspect $Container 2>$null
 if ($LASTEXITCODE -ne 0 -or -not $inspectRaw) {
   $checks += New-ConfigBCheck "H" "container exists" $false "docker inspect failed for '$Container'"
@@ -34,21 +35,25 @@ if ($LASTEXITCODE -ne 0 -or -not $inspectRaw) {
   $checks += Get-ConfigBHostChecks -Inspect $inspect -Workspace $Workspace -OutDir $OutDir
 }
 
-# C rows: the in-container probe
-$probeText = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "probe.sh")).Replace("`r", "")
-$probeLines = @($probeText | & docker exec -i $Container sh -s 2>$null)
-$checks += Get-ConfigBProbeChecks -P (ConvertFrom-ConfigBProbe $probeLines)
+# C rows: the in-container probe. A failed docker exec is a failed check, not an empty probe.
+$probe = Invoke-ConfigBProbe -Container $Container
+$checks += New-ConfigBCheck "C" "probe ran in the container (docker exec exit 0)" ($probe.ExitCode -eq 0) "docker exec exit=$($probe.ExitCode)"
+$checks += Get-ConfigBProbeChecks -P $probe.Values
 
 # 6a / 6c / 7a: state files of the watchdog and the output watcher
 $wdState = Read-ConfigBState $WatchdogStatePath
 $owState = Read-ConfigBState $OutputWatchStatePath
 $wdSha = Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1")
 $owSha = Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")
+$libSha = Get-FileSha256 $script:ConfigBLibPath
+$sblSha = Get-FileSha256 $script:ConfigBSandboxLibPath
 $checks += Get-ConfigBWatchdogCheck -State $wdState -Container $Container -ScriptSha256 $wdSha `
-  -ProcessAlive (Test-ProcessAlive (Get-Prop $wdState 'pid'))
+  -LibSha256 $libSha -SandboxLibSha256 $sblSha `
+  -ProcessAlive (Test-ProcessAlive -ProcessId (Get-Prop $wdState 'pid') -StartUtc (Get-Prop $wdState 'pid_start_utc'))
 $checks += Get-ConfigBBudgetCheck -BudgetSeconds $BudgetSeconds -State $wdState
-$checks += Get-ConfigBOutputCheck -State $owState -OutDir $OutDir -ExpectedCapBytes $script:ConfigBOutputCapBytes `
-  -ProcessAlive (Test-ProcessAlive (Get-Prop $owState 'pid')) -ScriptSha256 $owSha
+$checks += Get-ConfigBOutputCheck -State $owState -Container $Container -OutDir $OutDir -ExpectedCapBytes $script:ConfigBOutputCapBytes `
+  -ProcessAlive (Test-ProcessAlive -ProcessId (Get-Prop $owState 'pid') -StartUtc (Get-Prop $owState 'pid_start_utc')) `
+  -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha
 
 # 4b: snapshot (TODO: not implemented; fails closed)
 try {

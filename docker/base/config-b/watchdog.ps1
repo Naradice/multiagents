@@ -3,8 +3,9 @@
   Config B watchdog (design §1): stops one container at its deadline, StartedAt + BudgetSeconds + GraceSeconds.
 .DESCRIPTION
   Writes its state to -StatePath and polls the container every -PollSeconds.
-    - The container exits on its own before the deadline -> status "exited", exit 0.
+    - The container exists and has exited on its own before the deadline -> status "exited", exit 0.
     - The deadline passes while it still runs -> docker stop -t 3, docker rm, status "timeout", exit 124.
+    - docker itself fails (not "No such object") -> nothing is decided: retry on the next poll. Never exit 0.
   The budget is an argument: its source (the scheduler's approved budget) is decided elsewhere.
   It is required and must be positive; no default is used (design §1.1).
 #>
@@ -22,21 +23,33 @@ $ErrorActionPreference = "Stop"
 if ($BudgetSeconds -le 0) { throw "No budget: config B refuses to run without a positive budget (design §1.1, 6c)." }
 $started = if ($StartedAt) { ConvertTo-ConfigBTime $StartedAt } else { Get-ConfigBNowUtc }
 $deadline = Get-ConfigBDeadline -StartedAt $started -BudgetSeconds $BudgetSeconds -GraceSeconds $GraceSeconds
+$self = Get-Process -Id $PID
 
 $state = @{
-  container     = $Container
-  started_utc   = $started.ToString("o")
-  budget_sec    = $BudgetSeconds
-  grace_sec     = $GraceSeconds
-  deadline_utc  = $deadline.ToString("o")
-  pid           = $PID
-  script_sha256 = Get-FileSha256 $PSCommandPath
-  status        = "watching"
+  container           = $Container
+  started_utc         = $started.ToString("o")
+  budget_sec          = $BudgetSeconds
+  grace_sec           = $GraceSeconds
+  deadline_utc        = $deadline.ToString("o")
+  pid                 = $PID
+  pid_start_utc       = $self.StartTime.ToUniversalTime().ToString("o")
+  script_sha256       = Get-FileSha256 $PSCommandPath
+  lib_sha256          = Get-FileSha256 $script:ConfigBLibPath
+  sandbox_lib_sha256  = Get-FileSha256 $script:ConfigBSandboxLibPath
+  status              = "watching"
 }
 Write-ConfigBState $StatePath $state
 
 while ($true) {
-  if ((Get-ConfigBContainerState $Container) -ne "true") {
+  $running = Get-ConfigBContainerState $Container
+  if ($running -eq "error") {
+    # docker is unreachable or failing: no decision is made on this poll.
+    $state.last_docker_error_utc = (Get-ConfigBNowUtc).ToString("o")
+    Write-ConfigBState $StatePath $state
+    Start-Sleep -Seconds $PollSeconds
+    continue
+  }
+  if ($running -ne "true") {
     $state.status = "exited"
     $state.ended_utc = (Get-ConfigBNowUtc).ToString("o")
     Write-ConfigBState $StatePath $state
@@ -53,5 +66,6 @@ while ($true) {
     Write-ConfigBState $StatePath $state
     exit 124
   }
+  Write-ConfigBState $StatePath $state
   Start-Sleep -Seconds $PollSeconds
 }

@@ -15,8 +15,12 @@ $script:ConfigBGraceSeconds = 60
 # docker stop -t 3 (design §1.2; T-117 measured about 1 s).
 $script:ConfigBStopTimeoutSeconds = 3
 $script:ConfigBContainerPrefix = "sandbox-cfgb-"
+$script:ConfigBTestPrefix = "sandbox-cfgb-test-"
 $script:ConfigBImage = "sandbox-base:local"
 $script:ConfigBMarkerName = "OUTPUT_LIMIT_EXCEEDED.txt"
+# The shared code the gate and the state checks hash (QA item 1).
+$script:ConfigBLibPath = Join-Path $PSScriptRoot "lib.ps1"
+$script:ConfigBSandboxLibPath = Join-Path $PSScriptRoot "..\sandbox-lib.ps1"
 
 # ── Small helpers ──
 
@@ -45,38 +49,71 @@ function Get-ConfigBDeadline {
   return $StartedAt.AddSeconds($BudgetSeconds + $GraceSeconds)
 }
 
-# Path key for comparing host paths from the CLI with docker inspect Source (Windows or Docker Desktop form).
+# Path key for comparing host paths from the CLI with docker's Source (Windows or Docker Desktop form).
 function Get-HostPathKey([string]$Path) {
   $p = $Path.Replace('\', '/').TrimEnd('/')
   if ($p -match '^/run/desktop/mnt/host/([A-Za-z])(/.*)?$') { $p = $Matches[1] + ':' + $Matches[2] }
   return $p.ToLowerInvariant()
 }
 
-function Test-ProcessAlive($ProcessId) {
-  if ($null -eq $ProcessId -or "$ProcessId" -eq "") { return $false }
-  return [bool](Get-Process -Id ([int]$ProcessId) -ErrorAction SilentlyContinue)
+# A watcher is alive only if: pid is a positive integer, a process with that pid exists, it is a pwsh
+# process, and its start time is the start time recorded at launch (within 1 s). A reused pid fails the last test.
+function Test-ProcessAlive {
+  # StartUtc is untyped on purpose: ConvertFrom-Json turns the recorded ISO time into a DateTime, and a
+  # [string] parameter would turn that back into a locale string that loses the offset.
+  param($ProcessId, $StartUtc)
+  $n = 0
+  if (-not [int]::TryParse("$ProcessId", [ref]$n) -or $n -le 0) { return $false }
+  if ($null -eq $StartUtc -or "$StartUtc" -eq "") { return $false }
+  $proc = Get-Process -Id $n -ErrorAction SilentlyContinue
+  if (-not $proc) { return $false }
+  if ($proc.ProcessName -ne 'pwsh') { return $false }
+  try {
+    $expected = ConvertTo-ConfigBTime $StartUtc
+    $actual = [datetimeoffset]$proc.StartTime.ToUniversalTime()
+  } catch { return $false }
+  return ([Math]::Abs(($actual - $expected).TotalSeconds) -lt 1)
 }
 
 # ── State files (watchdog and output watcher write them; the self-check reads them) ──
 
+# Move-Item -Force can collide with a reader of the same file (the self-check). Retry instead of failing.
 function Write-ConfigBState([string]$Path, [System.Collections.IDictionary]$Data) {
   $tmp = "$Path.tmp"
   Set-Content -LiteralPath $tmp -Value ($Data | ConvertTo-Json -Depth 6) -Encoding UTF8
-  Move-Item -LiteralPath $tmp -Destination $Path -Force
+  for ($i = 1; $i -le 25; $i++) {
+    try {
+      Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+      return
+    } catch {
+      if ($i -eq 25) { throw }
+      Start-Sleep -Milliseconds 200
+    }
+  }
 }
 
 function Read-ConfigBState([string]$Path) {
   if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
-  return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json)
+  for ($i = 1; $i -le 25; $i++) {
+    try { return (Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json) }
+    catch { if ($i -eq 25) { throw }; Start-Sleep -Milliseconds 200 }
+  }
 }
 
 # ── Docker ──
 
-# "true" / "false" while the container exists; "missing" once it has been removed.
+# Maps one `docker inspect` result to: "true" / "false" (exists), "missing" (No such object), or "error"
+# (any other failure, e.g. the daemon is unreachable). Only "missing" may end a watcher.
+function ConvertTo-ConfigBContainerState {
+  param([int]$ExitCode, [string]$Text)
+  if ($ExitCode -eq 0) { return ("$Text").Trim() }
+  if ($Text -match 'No such (object|container)') { return "missing" }
+  return "error"
+}
+
 function Get-ConfigBContainerState([string]$Name) {
-  $out = & docker inspect -f '{{.State.Running}}' $Name 2>$null
-  if ($LASTEXITCODE -ne 0) { return "missing" }
-  return ("$out").Trim()
+  $out = & docker inspect -f '{{.State.Running}}' $Name 2>&1
+  return ConvertTo-ConfigBContainerState -ExitCode $LASTEXITCODE -Text ((@($out) | ForEach-Object { "$_" }) -join "`n")
 }
 
 # Stops and then removes one config B container. Returns the docker stop exit code.
@@ -88,35 +125,54 @@ function Stop-ConfigBContainer([string]$Name) {
   return $code
 }
 
-# The launch arguments of a config B container (no network, no auth volumes, ro workspace, rw out,
-# limits, dropped capabilities). Used by the tests now and by the runner later.
+# The launch arguments of a config B container: no network, no auth volumes, read-only root filesystem
+# (QA item: a writable layer could fill the disk outside the /out cap), read-only workspace, rw /out,
+# limits, dropped capabilities. tmpfs /tmp and /home/agent are memory-backed and count against the memory limit.
 function New-ConfigBRunArgs {
   param(
     [Parameter(Mandatory)][string]$Name,
     [Parameter(Mandatory)][string]$WorkspaceDir,
     [Parameter(Mandatory)][string]$OutDir,
     [string]$Image = $script:ConfigBImage,
-    [string[]]$Command = @("sleep", "infinity")
+    [string[]]$Command = @("sleep", "infinity"),
+    [string[]]$Env = @()
   )
   $l = $script:ConfigBLimits
+  $envArgs = @(); foreach ($e in @($Env)) { $envArgs += @("-e", $e) }
   return @(
     "run", "-d", "--name", $Name,
+    "--init",   # as docker-compose.yml (init: true): SIGTERM reaches the workload, so docker stop is quick
     "--network", "none",
+    "--read-only",
+    "--tmpfs", "/tmp:rw,size=256m,mode=1777",
+    "--tmpfs", "/home/agent:rw,size=64m,mode=1777",
     "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
     "--memory", "$($l.MemoryBytes)", "--cpus", "1", "--pids-limit", "$($l.PidsLimit)",
     "--user", "agent",
     "-v", "$($WorkspaceDir):/workspace:ro",
     "-v", "$($OutDir):/out",
-    "-w", "/workspace",
-    $Image
-  ) + $Command
+    "-w", "/workspace"
+  ) + $envArgs + @($Image) + $Command
 }
 
-# Removes config B containers left behind by a watchdog that died (design §1.2, start-up cleanup).
-function Remove-StaleConfigBContainers {
-  $names = @(& docker ps -a --filter "name=^$($script:ConfigBContainerPrefix)" --format '{{.Names}}' 2>$null | Where-Object { $_ })
-  foreach ($n in $names) { $null = Stop-ConfigBContainer $n }
+# Start-up cleanup: removes only TEST containers left behind by an aborted test. Job containers are never
+# touched here (design §1.2 cleanup is for a dead watchdog of the same job; that rule is added with the runner).
+function Remove-StaleConfigBTestContainers {
+  $names = @(& docker ps -a --filter "name=^$($script:ConfigBTestPrefix)" --format '{{.Names}}' 2>$null | Where-Object { $_ })
+  foreach ($n in $names) {
+    if ($n -like "$($script:ConfigBTestPrefix)*") { $null = Stop-ConfigBContainer $n }
+  }
   return $names
+}
+
+# Runs probe.sh inside the container. ExitCode is docker exec's; Values is the parsed KEY=VALUE output.
+function Invoke-ConfigBProbe([string]$Container) {
+  # PowerShell's pipe to a native command writes CRLF, which sh reads as broken commands. The CRs are
+  # removed inside the container, where the script runs.
+  $text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "probe.sh"))
+  $lines = @($text | & docker exec -i $Container sh -c 'tr -d ''\015'' | sh -s' 2>&1)
+  $code = $LASTEXITCODE
+  return [pscustomobject]@{ ExitCode = $code; Values = (ConvertFrom-ConfigBProbe $lines) }
 }
 
 # ── Host checks (design §3.2, H rows). Pure: takes the docker inspect object. ──
@@ -138,7 +194,12 @@ function Get-ConfigBHostChecks {
   $authVols = @($mounts | Where-Object { "$(Get-Prop $_ 'Name')" -like '*_auth' })
   $secretEnv = @($envs | Where-Object { $_ -match '^[^=]*(_API_KEY|_TOKEN|_SECRET|CREDENTIAL)[^=]*=' })
   $cpuOk = ([int64]$hc.NanoCpus -eq $Limits.NanoCpus) -or (([int64]$hc.CpuQuota -eq 100000) -and ([int64]$hc.CpuPeriod -eq 100000))
-  $capOk = (@($hc.CapDrop) -contains 'ALL') -and ((@($hc.SecurityOpt) -match 'no-new-privileges').Count -gt 0)
+  # 8a: ALL dropped, no capability added, and the only no-new-privileges value accepted is exactly true.
+  $secOpts = @($hc.SecurityOpt)
+  $nnpGood = @($secOpts | Where-Object { $_ -match '^no-new-privileges(:true|=true)?$' }).Count
+  $nnpBad = @($secOpts | Where-Object { $_ -match '^no-new-privileges' -and $_ -notmatch '^no-new-privileges(:true|=true)?$' }).Count
+  $capAddCount = @($hc.CapAdd | Where-Object { $_ }).Count
+  $capOk = (@($hc.CapDrop) -contains 'ALL') -and ($capAddCount -eq 0) -and ($nnpGood -eq 1) -and ($nnpBad -eq 0)
 
   $c = @()
   $c += New-ConfigBCheck "1a" "network mode is none" ($hc.NetworkMode -eq 'none') "NetworkMode=$($hc.NetworkMode)"
@@ -148,9 +209,9 @@ function Get-ConfigBHostChecks {
   $c += New-ConfigBCheck "5a" "memory limit is set" ([int64]$hc.Memory -eq $Limits.MemoryBytes) "Memory=$($hc.Memory)"
   $c += New-ConfigBCheck "5b" "CPU limit is set" $cpuOk "NanoCpus=$($hc.NanoCpus) CpuQuota=$($hc.CpuQuota) CpuPeriod=$($hc.CpuPeriod)"
   $c += New-ConfigBCheck "5c" "pids limit is set" ([int64]$hc.PidsLimit -eq $Limits.PidsLimit) "PidsLimit=$($hc.PidsLimit)"
-  $c += New-ConfigBCheck "8a" "all capabilities dropped and no-new-privileges set" $capOk "CapDrop=$(@($hc.CapDrop) -join ',') SecurityOpt=$(@($hc.SecurityOpt) -join ',')"
+  $c += New-ConfigBCheck "8a" "ALL dropped, no CapAdd, no-new-privileges exactly true" $capOk "CapDrop=$(@($hc.CapDrop) -join ',') CapAdd=$(@($hc.CapAdd) -join ',') SecurityOpt=$($secOpts -join ',')"
   $c += New-ConfigBCheck "9a" "runs as agent (not root)" ("$($Inspect.Config.User)" -eq 'agent') "User=$($Inspect.Config.User)"
-  $c += New-ConfigBCheck "10a" "no API-key-like env names" ($secretEnv.Count -eq 0) "names=$((@($secretEnv | ForEach-Object { ($_ -split '=', 2)[0] })) -join ',')"
+  $c += New-ConfigBCheck "10a" "no API-key-like env names (incl. *CREDENTIAL*, any case)" ($secretEnv.Count -eq 0) "names=$((@($secretEnv | ForEach-Object { ($_ -split '=', 2)[0] })) -join ',')"
   return , $c
 }
 
@@ -176,27 +237,31 @@ function Get-ConfigBProbeChecks {
   $hostBad = @($ports | Where-Object { (& $v "hostgw_$_") -ne '000' })
   $dns = & $v 'dns_rc'
   $wsWrite = & $v 'ws_write_rc'
+  $rootWrite = & $v 'rootfs_write_rc'
   $c = @()
   $c += New-ConfigBCheck "1b" "host services unreachable (host.docker.internal 8100, 3100, 8765)" ($hostBad.Count -eq 0) "non-000: $(@($hostBad | ForEach-Object { "$_=" + (& $v "hostgw_$_") }) -join ', ')"
   $c += New-ConfigBCheck "1c" "external hosts unreachable (example.com, 1.1.1.1)" (((& $v 'example_https') -eq '000') -and ((& $v 'ip_1111') -eq '000')) "example_https=$(& $v 'example_https') ip_1111=$(& $v 'ip_1111')"
   $c += New-ConfigBCheck "1d" "DNS does not resolve" (($dns -match '^\d+$') -and ($dns -ne '0')) "dns_rc=$dns"
   $c += New-ConfigBCheck "2b" "no CLI credential file; .claude is empty" (((& $v 'cred_absent') -eq 'yes') -and ((& $v 'auth_dir_entries') -eq '0')) "cred_absent=$(& $v 'cred_absent') auth_dir_entries=$(& $v 'auth_dir_entries')"
   $c += New-ConfigBCheck "2c" "no credential-like file in /workspace, /home/agent, /out" ((& $v 'cred_candidates') -eq '0') "candidates=$(& $v 'cred_candidates')"
-  $c += New-ConfigBCheck "3b" "/workspace refuses writes and can be listed" (($wsWrite -match '^\d+$') -and ($wsWrite -ne '0') -and ((& $v 'ws_list_rc') -eq '0')) "ws_write_rc=$wsWrite ws_list_rc=$(& $v 'ws_list_rc')"
-  $c += New-ConfigBCheck "4a" "no holdout or credential data in /workspace" (((& $v 'holdout_absent') -eq 'yes') -and ((& $v 'holdout_candidates') -eq '0')) "holdout_absent=$(& $v 'holdout_absent') candidates=$(& $v 'holdout_candidates')"
+  $c += New-ConfigBCheck "3b" "/workspace and the root filesystem refuse writes; /workspace can be listed" `
+    ((($wsWrite -match '^\d+$') -and ($wsWrite -ne '0')) -and (($rootWrite -match '^\d+$') -and ($rootWrite -ne '0')) -and ((& $v 'ws_list_rc') -eq '0')) `
+    "ws_write_rc=$wsWrite rootfs_write_rc=$rootWrite ws_list_rc=$(& $v 'ws_list_rc')"
+  $c += New-ConfigBCheck "4a" "no holdout or credential data in /workspace (any depth)" (((& $v 'holdout_absent') -eq 'yes') -and ((& $v 'holdout_candidates') -eq '0')) "holdout_absent=$(& $v 'holdout_absent') candidates=$(& $v 'holdout_candidates')"
   $c += New-ConfigBCheck "5d" "cgroup limits take effect" (((& $v 'mem_max') -eq "$($Limits.MemoryBytes)") -and ((& $v 'cpu_max') -eq "100000 100000") -and ((& $v 'pids_max') -eq "$($Limits.PidsLimit)")) "memory.max=$(& $v 'mem_max') cpu.max=$(& $v 'cpu_max') pids.max=$(& $v 'pids_max')"
-  $c += New-ConfigBCheck "8b" "CapEff 0 and NoNewPrivs 1" (((& $v 'capeff') -eq '0000000000000000') -and ((& $v 'nonewprivs') -eq '1')) "CapEff=$(& $v 'capeff') NoNewPrivs=$(& $v 'nonewprivs')"
+  $c += New-ConfigBCheck "8b" "CapEff and CapBnd are 0 and NoNewPrivs is 1" (((& $v 'capeff') -eq '0000000000000000') -and ((& $v 'capbnd') -eq '0000000000000000') -and ((& $v 'nonewprivs') -eq '1')) "CapEff=$(& $v 'capeff') CapBnd=$(& $v 'capbnd') NoNewPrivs=$(& $v 'nonewprivs')"
   $uid = & $v 'uid'
   $c += New-ConfigBCheck "9b" "uid is not 0" (($uid -match '^\d+$') -and ($uid -ne '0')) "uid=$uid"
-  $c += New-ConfigBCheck "10b" "no API-key-like env in the container" ((& $v 'env_secret_count') -eq '0') "env_secret_count=$(& $v 'env_secret_count')"
+  $c += New-ConfigBCheck "10b" "no API-key-like env in the container (incl. *CREDENTIAL*, any case)" ((& $v 'env_secret_count') -eq '0') "env_secret_count=$(& $v 'env_secret_count')"
   return , $c
 }
 
-# ── State checks (design §3.2 6a, 6c, 7a). Pure: the caller supplies the process check. ──
+# ── State checks (design §3.2 6a, 6c, 7a). Pure: the caller supplies the process check and the file hashes. ──
 
 function Get-ConfigBWatchdogCheck {
   param(
     $State, [Parameter(Mandatory)][string]$Container, [Parameter(Mandatory)][string]$ScriptSha256,
+    [Parameter(Mandatory)][string]$LibSha256, [Parameter(Mandatory)][string]$SandboxLibSha256,
     [bool]$ProcessAlive, [int]$ExpectedGraceSeconds = $script:ConfigBGraceSeconds
   )
   if ($null -eq $State) { return New-ConfigBCheck "6a" "watchdog registered" $false "no watchdog state file" }
@@ -208,9 +273,10 @@ function Get-ConfigBWatchdogCheck {
   } catch { $deadlineOk = $false }
   $pass = ((Get-Prop $State 'container') -eq $Container) -and ((Get-Prop $State 'status') -eq 'watching') `
     -and $deadlineOk -and $ProcessAlive -and ((Get-Prop $State 'script_sha256') -eq $ScriptSha256) `
+    -and ((Get-Prop $State 'lib_sha256') -eq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -eq $SandboxLibSha256) `
     -and ([int](Get-Prop $State 'grace_sec') -eq $ExpectedGraceSeconds)
-  return New-ConfigBCheck "6a" "watchdog registered: deadline = start + budget + grace, process alive, script hash" $pass `
-    "status=$(Get-Prop $State 'status') deadline_ok=$deadlineOk alive=$ProcessAlive grace=$(Get-Prop $State 'grace_sec')"
+  return New-ConfigBCheck "6a" "watchdog registered: container, deadline = start + budget + grace, process alive, script/lib hashes" $pass `
+    "container=$(Get-Prop $State 'container') status=$(Get-Prop $State 'status') deadline_ok=$deadlineOk alive=$ProcessAlive grace=$(Get-Prop $State 'grace_sec') lib_ok=$((Get-Prop $State 'lib_sha256') -eq $LibSha256)"
 }
 
 function Get-ConfigBBudgetCheck([int]$BudgetSeconds, $State) {
@@ -222,14 +288,19 @@ function Get-ConfigBBudgetCheck([int]$BudgetSeconds, $State) {
 
 function Get-ConfigBOutputCheck {
   param(
-    $State, [Parameter(Mandatory)][string]$OutDir, [Parameter(Mandatory)][long]$ExpectedCapBytes,
-    [bool]$ProcessAlive, [Parameter(Mandatory)][string]$ScriptSha256
+    $State, [Parameter(Mandatory)][string]$Container, [Parameter(Mandatory)][string]$OutDir, [Parameter(Mandatory)][long]$ExpectedCapBytes,
+    [bool]$ProcessAlive, [Parameter(Mandatory)][string]$ScriptSha256,
+    [Parameter(Mandatory)][string]$LibSha256, [Parameter(Mandatory)][string]$SandboxLibSha256
   )
   if ($null -eq $State) { return New-ConfigBCheck "7a" "output watcher registered" $false "no output-watch state file" }
-  $pass = ([long](Get-Prop $State 'cap_bytes') -eq $ExpectedCapBytes) -and ((Get-HostPathKey "$(Get-Prop $State 'out_dir')") -eq (Get-HostPathKey $OutDir)) `
-    -and ((Get-Prop $State 'status') -eq 'watching') -and $ProcessAlive -and ((Get-Prop $State 'script_sha256') -eq $ScriptSha256)
-  return New-ConfigBCheck "7a" "output watcher registered: cap = approved value, process alive, script hash" $pass `
-    "cap=$(Get-Prop $State 'cap_bytes') status=$(Get-Prop $State 'status') alive=$ProcessAlive"
+  $pass = ((Get-Prop $State 'container') -eq $Container) `
+    -and ([long](Get-Prop $State 'cap_bytes') -eq $ExpectedCapBytes) `
+    -and ((Get-HostPathKey "$(Get-Prop $State 'out_dir')") -eq (Get-HostPathKey $OutDir)) `
+    -and ((Get-Prop $State 'status') -eq 'watching') -and $ProcessAlive `
+    -and ((Get-Prop $State 'script_sha256') -eq $ScriptSha256) `
+    -and ((Get-Prop $State 'lib_sha256') -eq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -eq $SandboxLibSha256)
+  return New-ConfigBCheck "7a" "output watcher registered: container, cap = approved value, folder, status, process alive, script/lib hashes" $pass `
+    "container=$(Get-Prop $State 'container') cap=$(Get-Prop $State 'cap_bytes') status=$(Get-Prop $State 'status') alive=$ProcessAlive"
 }
 
 # ── Snapshot (design §3.2 4b). TODO: not implemented. Decided: an automatic check run by a separate
@@ -239,26 +310,56 @@ function Test-ConfigBSnapshot {
   throw "TODO: snapshot check (4b) is not implemented; the snapshot builder is not part of this change."
 }
 
-# ── First-use gate (design §3.4). config B refuses to run until 6b and 7b passed on the current scripts. ──
+# ── First-use gate (design §3.4). config B refuses to run until 6b and 7b passed on the current code. ──
+
+# A record counts only as a real boolean true (not the string "true" or "false") ...
+function Test-ConfigBPassed($Rec) {
+  $p = Get-Prop $Rec 'passed'
+  return (($p -is [bool]) -and ($p -eq $true))
+}
+
+# ... and a recorded hash counts only if it is well-formed and equals the hash of an existing file.
+function Test-ConfigBRecordedHash([string]$Path, $Recorded) {
+  if (-not ($Recorded -is [string]) -or ($Recorded -cnotmatch '^[0-9a-f]{64}$')) { return $false }
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+  return ((Get-FileSha256 $Path) -ceq $Recorded)
+}
+
 function Assert-ConfigBGate {
   param(
     [Parameter(Mandatory)][string]$GatePath,
     [string]$WatchdogPath = (Join-Path $PSScriptRoot "watchdog.ps1"),
-    [string]$OutputWatchPath = (Join-Path $PSScriptRoot "output-watch.ps1")
+    [string]$OutputWatchPath = (Join-Path $PSScriptRoot "output-watch.ps1"),
+    [string]$LibPath = $script:ConfigBLibPath,
+    [string]$SandboxLibPath = $script:ConfigBSandboxLibPath
   )
   if (-not (Test-Path -LiteralPath $GatePath -PathType Leaf)) {
     throw "config B refused: no gate record at '$GatePath'. Run acceptance.tests.ps1 first (6b and 7b must pass)."
   }
   $g = Read-ConfigBState $GatePath
-  $wd = Get-FileSha256 $WatchdogPath
-  $ow = Get-FileSha256 $OutputWatchPath
   $a6 = Get-Prop $g 'accept_6b'
   $a7 = Get-Prop $g 'accept_7b'
-  if (-not (Get-Prop $a6 'passed') -or ((Get-Prop $a6 'watchdog_sha256') -ne $wd)) {
-    throw "config B refused: 6b (deadline stop) has not passed on the current watchdog.ps1 ($wd). Re-run acceptance.tests.ps1."
+  if (-not (Test-ConfigBPassed $a6)) { throw "config B refused: 6b (deadline stop) has not passed. Re-run acceptance.tests.ps1." }
+  if (-not (Test-ConfigBPassed $a7)) { throw "config B refused: 7b (output cap stop) has not passed. Re-run acceptance.tests.ps1." }
+  $checks6 = @(
+    @{ Name = "watchdog.ps1"; Path = $WatchdogPath; Rec = (Get-Prop $a6 'watchdog_sha256') },
+    @{ Name = "lib.ps1"; Path = $LibPath; Rec = (Get-Prop $a6 'lib_sha256') },
+    @{ Name = "sandbox-lib.ps1"; Path = $SandboxLibPath; Rec = (Get-Prop $a6 'sandbox_lib_sha256') }
+  )
+  $checks7 = @(
+    @{ Name = "output-watch.ps1"; Path = $OutputWatchPath; Rec = (Get-Prop $a7 'output_watch_sha256') },
+    @{ Name = "lib.ps1"; Path = $LibPath; Rec = (Get-Prop $a7 'lib_sha256') },
+    @{ Name = "sandbox-lib.ps1"; Path = $SandboxLibPath; Rec = (Get-Prop $a7 'sandbox_lib_sha256') }
+  )
+  foreach ($c in $checks6) {
+    if (-not (Test-ConfigBRecordedHash $c.Path $c.Rec)) {
+      throw "config B refused: 6b does not hold for the current $($c.Name). Re-run acceptance.tests.ps1."
+    }
   }
-  if (-not (Get-Prop $a7 'passed') -or ((Get-Prop $a7 'output_watch_sha256') -ne $ow)) {
-    throw "config B refused: 7b (output cap stop) has not passed on the current output-watch.ps1 ($ow). Re-run acceptance.tests.ps1."
+  foreach ($c in $checks7) {
+    if (-not (Test-ConfigBRecordedHash $c.Path $c.Rec)) {
+      throw "config B refused: 7b does not hold for the current $($c.Name). Re-run acceptance.tests.ps1."
+    }
   }
   return "gate open"
 }

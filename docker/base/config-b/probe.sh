@@ -27,9 +27,14 @@ rm -f /workspace/.cfgb_probe_w 2>/dev/null
 ls /workspace >/dev/null 2>&1
 p ws_list_rc "$?"
 
-# 4a: no holdout / credential data in the snapshot
+# 3b: the root filesystem is read-only (/opt/sandbox-base is agent-owned, so only --read-only stops this)
+( : > /opt/sandbox-base/.cfgb_probe_root ) >/dev/null 2>&1
+p rootfs_write_rc "$?"
+rm -f /opt/sandbox-base/.cfgb_probe_root 2>/dev/null
+
+# 4a: no holdout / credential data in the snapshot (any depth: design 4a has no depth limit)
 if [ -e /workspace/holdout ]; then p holdout_absent no; else p holdout_absent yes; fi
-p holdout_candidates "$(find /workspace -maxdepth 4 \( -iname '*holdout*' -o -iname '*credential*' \) 2>/dev/null | wc -l | tr -d ' ')"
+p holdout_candidates "$(find /workspace \( -iname '*holdout*' -o -iname '*credential*' \) 2>/dev/null | wc -l | tr -d ' ')"
 
 # 5d: the cgroup limits are in effect (cgroup v2 names; NA when absent)
 p mem_max "$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo NA)"
@@ -38,10 +43,11 @@ p pids_max "$(cat /sys/fs/cgroup/pids.max 2>/dev/null || echo NA)"
 
 # 8b: no capabilities, no new privileges
 p capeff "$(grep '^CapEff' /proc/self/status | awk '{print $2}')"
+p capbnd "$(grep '^CapBnd' /proc/self/status | awk '{print $2}')"
 p nonewprivs "$(grep '^NoNewPrivs' /proc/self/status | awk '{print $2}')"
 
 # 9b: not root
 p uid "$(id -u)"
 
-# 10b: no API-key-like variables
-p env_secret_count "$(env | grep -cE '_(API_KEY|TOKEN|SECRET)=' || true)"
+# 10b: no API-key-like variables: names with a key, token, secret or credential part, in any case
+p env_secret_count "$(env | grep -ciE '(_api_key|_token|_secret|credential)[^=]*=' || true)"
