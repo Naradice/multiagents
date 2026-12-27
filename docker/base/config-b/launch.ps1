@@ -4,22 +4,24 @@
 .DESCRIPTION
   Order (each step stops the run unless it passes):
     1. Refuse (no folder created) unless every input is valid, the gate is open, and the gate path is provably
-       outside the run folder (canonical identity, reparse chain checked). Operational use needs -TrustedGateRoot;
-       -TestOnlyGate is for the test suite only and is recorded as such (R4).
+       outside the run folder (canonical identity, reparse chain checked). No gate root is approved yet, so every run
+       needs -TestOnlyGate and is recorded as test-only. There is no operational mode (R4).
     2. Refuse if the run folder's parent chain has a reparse point; create the run folder exclusively; write run.json.
     3. Copy the approved folder into the snapshot folder (snapshot-copy.ps1, raw blob bytes).
-    4. Create a HELD container (sleep infinity) with label multiagents.config-b.run=<guid>. The container becomes
+    4. Record the run label, then create a HELD container (sleep infinity) with label multiagents.config-b.run=<guid>. The container becomes
        OWNED only after an inspect proves its ID, exact label and exact name (R2-c). Until then it is a candidate;
        a candidate is never stopped or removed. Owned IDs are used for every later docker call.
     5. Start the watchdog with StartedAt = the container's own start time (design §1.2). Wait for its first state.
     6. Start the output watcher (10 GB cap). Wait for its first state.
     7. Self-check (any failure: the workload does not run). Then check both watchers are alive (R1).
-    8. Workload as a job; stdout and stderr go to /out/workload.log. Both watchers are checked while the job is
-       NotStarted or Running. A death stops the container at once. Every wait is bounded (R1/QA3-c).
+    8. Workload in its own process; stdout and stderr go to /out/workload.log. Both watchers are checked while it runs.
+       A death stops the container at once. The launcher also has its own deadline (the watchdog's plus
+       $OverallSlackSeconds), for a watcher that is alive but stuck.
     9. Teardown by ID: bounded retries, confirmed by a state query showing missing. If not confirmed, the outcome
        is teardown_unconfirmed and the container is NOT claimed stopped (the watchers keep retrying).
    10. Success only if: teardown confirmed, both watchers exited with code 0 in status exited, snapshot unchanged
        after the run (detection only; see README), workload exit 0.
+  Every docker call and child process has a time limit (process.ps1). A timeout is recorded as unknown, never as stopped.
   run.json is written at every stage. A failed write exits nonzero. Exit 0 = outcome ok.
 #>
 param(
@@ -30,7 +32,6 @@ param(
   [Parameter(Mandatory)][int]$BudgetSeconds,
   [Parameter(Mandatory)][ValidateSet('stopgap-test')][string]$BudgetSource,
   [Parameter(Mandatory)][string]$GatePath,
-  [string]$TrustedGateRoot,
   [switch]$TestOnlyGate,
   [Parameter(Mandatory)][string]$RunDir,
   [Parameter(Mandatory)][string]$Workload
@@ -38,6 +39,13 @@ param(
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "lib.ps1")
 . (Join-Path $PSScriptRoot "snapshot.ps1")
+. (Join-Path $PSScriptRoot "process.ps1")
+
+# Time limits of the launcher's own steps (not of the workload: that is the budget).
+$RunTimeoutSeconds = 120        # docker run
+$TeardownTimeoutSeconds = 120   # all stop / rm / state-query attempts of one teardown together
+$StepTimeoutSeconds = 1800      # snapshot copy, self-check, snapshot re-check (each reads the whole snapshot)
+$OverallSlackSeconds = 60       # after the watchdog's own deadline, before the launcher takes over
 
 if (-not ('CfgBLongPath' -as [type])) {
   Add-Type -TypeDefinition @'
@@ -97,9 +105,9 @@ function Test-PathInside([string]$Child, [string]$Parent) {
 # Proves that one container ID is the one this run created: a successful inspect, the exact run label, the exact name.
 function Test-RunOwnedContainer([string]$Id, [string]$Guid, [string]$ContainerName) {
   if ($Id -cnotmatch '\A[0-9a-f]{64}\z') { return [pscustomobject]@{ ok = $false; why = "not a full container id" } }
-  $raw = & docker inspect $Id 2>$null
-  if ($LASTEXITCODE -ne 0) { return [pscustomobject]@{ ok = $false; why = "inspect failed (exit $LASTEXITCODE)" } }
-  try { $o = @(ConvertFrom-Json ($raw -join "`n"))[0] } catch { return [pscustomobject]@{ ok = $false; why = "inspect output unreadable" } }
+  $raw = Invoke-BoundedDocker @("inspect", $Id)
+  if ($raw.ExitCode -ne 0) { return [pscustomobject]@{ ok = $false; why = "inspect failed ($(Get-ExitText $raw))" } }
+  try { $o = @(ConvertFrom-Json $raw.Out)[0] } catch { return [pscustomobject]@{ ok = $false; why = "inspect output unreadable" } }
   $labels = Get-Prop (Get-Prop $o 'Config') 'Labels'
   if ((Get-Prop $o 'Id') -cne $Id) { return [pscustomobject]@{ ok = $false; why = "id mismatch" } }
   if ((Get-Prop $labels 'multiagents.config-b.run') -cne $Guid) { return [pscustomobject]@{ ok = $false; why = "run label mismatch" } }
@@ -107,23 +115,39 @@ function Test-RunOwnedContainer([string]$Id, [string]$Guid, [string]$ContainerNa
   return [pscustomobject]@{ ok = $true; why = "" }
 }
 
-# Stops and removes ONE owned container, by its verified ID, with bounded attempts. Success only when a state query
-# shows it missing (QA3). Never called with an unverified ID.
+function Get-ExitText($Result) {
+  if ($Result.TimedOut) { return "timeout" }
+  if ($null -eq $Result.ExitCode) { return "not started" }
+  return "exit $($Result.ExitCode)"
+}
+
+# Stops and removes ONE owned container, by its verified ID, with bounded attempts and one time limit for all of them.
+# Success only when a state query shows it missing (QA3); a call that timed out proves nothing. Never called with an
+# unverified ID. The caller writes the ID to run.json first, so it survives whatever happens here.
 function Remove-OwnedContainer([string]$Id) {
-  $attempts = 0; $stopCode = $null; $rmCode = $null
-  for ($i = 1; $i -le 5; $i++) {
-    $attempts = $i
-    $stopCode = Stop-ConfigBContainer $Id
-    $rmCode = $script:ConfigBLastRmExitCode
-    $st = Get-ConfigBContainerState $Id
-    if (Test-ConfigBGone $st) {
-      return [pscustomobject]@{ gone = $true; attempts = $attempts; stop_exit = $stopCode; rm_exit = $rmCode; last_state = $st }
-    }
+  $r = [pscustomobject]@{ gone = $false; attempts = 0; stop = $null; rm = $null; last_state = $null }
+  $until = (Get-ConfigBNowUtc).AddSeconds($TeardownTimeoutSeconds)
+  while ($r.attempts -lt 5 -and (Get-ConfigBNowUtc) -lt $until) {
+    $r.attempts++
+    $r.stop = Get-ExitText (Invoke-BoundedDocker @("stop", "-t", "$($script:ConfigBStopTimeoutSeconds)", $Id))
+    $r.rm = Get-ExitText (Invoke-BoundedDocker @("rm", $Id))
+    $q = Invoke-BoundedDocker @("inspect", "-f", "{{.State.Running}}", $Id)
+    $r.last_state = if ($null -eq $q.ExitCode) { "unknown ($(Get-ExitText $q))" }
+      else { ConvertTo-ConfigBContainerState -ExitCode $q.ExitCode -Text "$($q.Out)$($q.Err)" }
+    if (Test-ConfigBGone $r.last_state) { $r.gone = $true; return $r }
     Start-Sleep -Seconds 2
   }
-  return [pscustomobject]@{ gone = $false; attempts = $attempts; stop_exit = $stopCode; rm_exit = $rmCode
-    last_state = (Get-ConfigBContainerState $Id) }
+  return $r
 }
+function Format-Teardown($T) { return "gone=$($T.gone) attempts=$($T.attempts) stop=($($T.stop)) rm=($($T.rm)) last_state=$($T.last_state)" }
+
+# Runs one of this folder's scripts as a child process, bounded.
+function Invoke-ChildScript([string]$Script, [string[]]$ArgList) {
+  return Invoke-Bounded "pwsh" (@("-NoProfile", "-File", (Join-Path $PSScriptRoot $Script)) + $ArgList) $StepTimeoutSeconds
+}
+
+# A watcher's last state for the record. An unreadable file must not prevent the final record.
+function Read-FinalState([string]$Path) { try { return Read-ConfigBState $Path } catch { return $null } }
 
 # Waits until a watcher has written status "watching" and is still running (R1: readiness is liveness too).
 function Wait-WatcherReady($Proc, [string]$StatePath) {
@@ -136,7 +160,6 @@ function Wait-WatcherReady($Proc, [string]$StatePath) {
   return $false
 }
 
-function Join-ProcessArgs([string[]]$Values) { return (@($Values | ForEach-Object { '"' + $_ + '"' }) -join ' ') }
 function Start-WatcherProcess([string]$Script, [string[]]$ArgList, [string]$LogBase) {
   return Start-Process -FilePath "pwsh" -PassThru -WindowStyle Hidden `
     -RedirectStandardOutput "$LogBase.log" -RedirectStandardError "$LogBase.err.log" `
@@ -162,20 +185,18 @@ $gateCanon = Get-CanonicalPath $gateFull
 if (Test-PathInside $gateCanon $runCanon) {
   throw "The gate path resolves inside the run folder (the container can write /out). Refused."
 }
-if ($TrustedGateRoot) {
-  Assert-NoReparseChain $TrustedGateRoot
-  $rootCanon = Get-CanonicalPath $TrustedGateRoot
-  if (-not (Test-PathInside $gateCanon $rootCanon)) { throw "The gate path is not under -TrustedGateRoot. Refused." }
-  $gateProvenance = "trusted-root"
-} elseif ($TestOnlyGate) {
-  $gateProvenance = "test-only"
-} else {
-  throw "No trusted gate root given. Operational use is blocked until an owner-approved, ACL-checked gate root exists (-TestOnlyGate is for the tests only)."
+# Gate hashes prove that the code matches, not who controls the folder. No gate root is approved, so a caller cannot
+# claim one: test-only is the single mode until the owner approves a root and its check is added here (R4-d).
+if (-not $TestOnlyGate) {
+  throw "Operational use is blocked: no owner-approved gate root exists. Only -TestOnlyGate runs (tests) are possible."
 }
+$gateProvenance = "test-only"
 $null = Assert-ConfigBGate -GatePath $gateFull   # throws unless 6b and 7b passed on the current code
-Assert-DockerRunning
-$null = & docker inspect $Name 2>$null
-if ($LASTEXITCODE -eq 0) { throw "A container named '$Name' already exists; refusing to touch it." }
+$info = Invoke-BoundedDocker @("info", "--format", "{{.ServerVersion}}")
+if ($info.ExitCode -ne 0) { throw "Docker does not answer ($(Get-ExitText $info)). Nothing was created." }
+$same = Invoke-BoundedDocker @("inspect", $Name)
+if ($same.ExitCode -eq 0) { throw "A container named '$Name' already exists; refusing to touch it." }
+if ($null -eq $same.ExitCode) { throw "Could not check the container name ($(Get-ExitText $same)). Nothing was created." }
 
 # ── 2. Run folder (exclusive) and the first record ──
 New-Item -ItemType Directory -Path $script:RunFull -ErrorAction Stop | Out-Null
@@ -188,15 +209,17 @@ $script:Record = [ordered]@{
   name = $Name; budget_seconds = $BudgetSeconds; budget_source = $BudgetSource; grace_seconds = $script:ConfigBGraceSeconds
   approved_commit = $ApprovedCommit; allowed_folder = $AllowedFolder; gate = $gateFull; gate_provenance = $gateProvenance
   level = 2; config = "B"; started_utc = (Get-ConfigBNowUtc).ToString("o"); outcome = $null
-  container_id = $null; unverified_container_ids = @(); cleanup = $null; steps = @()
+  run_label = $null; container_id = $null; unverified_container_ids = @(); cleanup = $null; steps = @()
 }
 $null = Write-RunRecord
 if (-not $script:RecordWritten) { exit 1 }
 
 $guid = [guid]::NewGuid().ToString("N")
+$deadline = $null       # the launcher's own deadline, set from the container's start time
+$deadlineHit = $false
 $owned = $null          # set ONLY after Test-RunOwnedContainer proves the ID (R2-c)
 $teardown = $null
-$wd = $null; $ow = $null
+$wd = $null; $ow = $null; $exec = $null
 $watcherDied = $false
 $workloadCode = $null
 $abandoned = $false
@@ -205,58 +228,69 @@ function Test-WatchersAlive { return ($null -ne $wd) -and ($null -ne $ow) -and (
 
 try {
   # ── 3. Snapshot copy ──
-  $copyOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot "snapshot-copy.ps1") -RepoDir $RepoDir -Commit $ApprovedCommit `
-    -AllowedFolder $AllowedFolder -SnapshotDir $snap 2>&1
-  $copyCode = $LASTEXITCODE
-  $script:Record.steps += "snapshot-copy exit=$copyCode :: $((@($copyOut | ForEach-Object { "$_" })) -join ' | ')"
-  if ($copyCode -ne 0) { $script:Record.outcome = "snapshot_failed"; throw "snapshot copy failed" }
+  $copy = Invoke-ChildScript "snapshot-copy.ps1" @("-RepoDir", $RepoDir, "-Commit", $ApprovedCommit, "-AllowedFolder", $AllowedFolder, "-SnapshotDir", $snap)
+  $script:Record.steps += "snapshot-copy $(Get-ExitText $copy) :: $("$($copy.Out) $($copy.Err)".Trim())"
+  if ($copy.ExitCode -ne 0) { $script:Record.outcome = "snapshot_failed"; throw "snapshot copy failed" }
   New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
 
   # ── 4. Held container. The run's own report of an ID is only a candidate. ──
   $runArgs = New-ConfigBRunArgs -Name $Name -WorkspaceDir $snap -OutDir $out
   $runArgs = @("run", "--label", "multiagents.config-b.run=$guid") + @($runArgs | Select-Object -Skip 1)
-  $runOut = & docker @runArgs 2>&1
-  $runCode = $LASTEXITCODE
-  $reported = (@($runOut | ForEach-Object { "$_" }) | Select-Object -Last 1)
-  $reported = if ($reported) { "$reported".Trim() } else { "" }
-  $script:Record.steps += "docker run exit=$runCode"
+  # The label is on disk before the container can exist: it finds the container even if docker run never answers.
+  $script:Record.run_label = "multiagents.config-b.run=$guid"
+  if (-not (Write-RunRecord)) { $script:Record.outcome = "run_record_failed"; throw "run record not written; no container was requested" }
+  $run = Invoke-BoundedDocker $runArgs $RunTimeoutSeconds
+  $reported = @($run.Out.Trim() -split '\r?\n')[-1].Trim()
+  $script:Record.steps += "docker run $(Get-ExitText $run) $(if ($run.ExitCode -ne 0) { $run.Err.Trim() })".Trim()
 
   # Find every container carrying this run's label (exit status checked), and verify each one.
-  $found = @(& docker ps -aq --no-trunc --filter "label=multiagents.config-b.run=$guid" 2>$null)
-  $findCode = $LASTEXITCODE
-  $verified = @(); $rejected = @()
-  if ($findCode -ne 0) {
-    $script:Record.cleanup = "unknown: label lookup failed (exit $findCode); no container could be checked or removed"
+  $find = Invoke-BoundedDocker @("ps", "-aq", "--no-trunc", "--filter", "label=multiagents.config-b.run=$guid")
+  $verified = @()
+  if ($find.ExitCode -ne 0) {
+    $script:Record.cleanup = "unknown: label lookup failed ($(Get-ExitText $find)); no container could be checked or removed"
   } else {
-    foreach ($c in @($found | ForEach-Object { "$_".Trim() } | Where-Object { $_ })) {
+    foreach ($c in @($find.Out -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ })) {
       $v = Test-RunOwnedContainer $c $guid $Name
-      if ($v.ok) { $verified += $c } else { $rejected += $c; $script:Record.unverified_container_ids += $c; $script:Record.steps += "label match not verified: $c ($($v.why))" }
+      if ($v.ok) { $verified += $c } else { $script:Record.unverified_container_ids += $c; $script:Record.steps += "label match not verified: $c ($($v.why))" }
+    }
+    if ($verified.Count -eq 0 -and ($run.TimedOut -or $script:Record.unverified_container_ids.Count -gt 0)) {
+      $script:Record.cleanup = "unknown: no container could be verified, so none was removed; look for the run label"
     }
   }
-  if ($runCode -ne 0 -or $verified.Count -eq 0 -or $verified.Count -gt 1) {
+  if ($run.ExitCode -ne 0 -or $verified.Count -eq 0 -or $verified.Count -gt 1) {
     if ($verified.Count -eq 1) {
       # docker run failed after the container was created. The label proves it is ours: remove it, confirmed.
+      # Recovery identity: the ID is in the record before the removal is tried. Nothing is claimed stopped.
+      $script:Record.container_id = $verified[0]
+      $null = Write-RunRecord
       $t = Remove-OwnedContainer $verified[0]
-      $script:Record.steps += "partial-create cleanup gone=$($t.gone) attempts=$($t.attempts)"
+      $script:Record.steps += "partial-create cleanup $(Format-Teardown $t)"
       if (-not $t.gone) {
-        # Recovery identity: the ID stays in the record so an operator can find it. Nothing is claimed stopped.
-        $script:Record.container_id = $verified[0]
         $script:Record.outcome = "teardown_unconfirmed"; throw "partial container could not be removed"
       }
     }
-    if (-not $script:Record.outcome) { $script:Record.outcome = if ($runCode -ne 0) { "container_run_failed" } else { "ownership_unverified" } }
-    throw "container not owned by this run (run exit $runCode, verified $($verified.Count))"
+    if (-not $script:Record.outcome) {
+      # A docker run that never answered may still have created a container: without a confirmed removal that stays unknown.
+      $script:Record.outcome = if ($run.TimedOut -and $verified.Count -ne 1) { "teardown_unconfirmed" }
+        elseif ($run.ExitCode -ne 0) { "container_run_failed" } else { "ownership_unverified" }
+    }
+    throw "container not owned by this run (docker run $(Get-ExitText $run), verified $($verified.Count))"
   }
   $owned = $verified[0]
   $script:Record.container_id = $owned
+  if (-not (Write-RunRecord)) { $script:Record.outcome = "run_record_failed"; throw "run record not written" }
   if ($reported -and $reported -cne $owned) {
     # docker reported an ID that is not the verified container. Fail closed: the proven one is removed, nothing else is touched.
     $script:Record.steps += "docker run reported $reported, not the verified $owned"
     $script:Record.outcome = "ownership_unverified"
     throw "docker run reported an ID that is not this run's container"
   }
-  $null = Write-RunRecord
-  $startedRaw = (& docker inspect -f '{{.State.StartedAt}}' $owned 2>$null | Select-Object -First 1)
+  $st = Invoke-BoundedDocker @("inspect", "-f", "{{.State.StartedAt}}", $owned)
+  $startedRaw = $st.Out.Trim()
+  # Without the start time there is no deadline: the run stops here instead of counting from a later moment.
+  if ($st.ExitCode -ne 0 -or -not $startedRaw) { throw "the container's start time could not be read ($(Get-ExitText $st))" }
+  $deadline = (Get-ConfigBDeadline -StartedAt (ConvertTo-ConfigBTime $startedRaw) -BudgetSeconds $BudgetSeconds `
+    -GraceSeconds $script:ConfigBGraceSeconds).AddSeconds($OverallSlackSeconds)
 
   # ── 5. Watchdog: deadline counts from the container's own start (design §1.2) ──
   $wd = Start-WatcherProcess "watchdog.ps1" @("-Container", $owned, "-StatePath", $wdState, "-BudgetSeconds", "$BudgetSeconds",
@@ -269,15 +303,14 @@ try {
   if (-not (Wait-WatcherReady $ow $owState)) { $script:Record.outcome = "output_watch_not_ready"; throw "output watcher not ready" }
 
   # ── 7. Self-check, then liveness again (R1): any failure means the workload does not run ──
-  $scOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot "self-check.ps1") -Container $owned -Workspace $snap -OutDir $out `
-    -BudgetSeconds $BudgetSeconds -WatchdogStatePath $wdState -OutputWatchStatePath $owState `
-    -RepoDir $RepoDir -ApprovedCommit $ApprovedCommit -AllowedFolder $AllowedFolder -ResultPath $scResult 2>&1
-  $scCode = $LASTEXITCODE
-  $script:Record.steps += "self-check exit=$scCode"
-  if ($scCode -ne 0) { $script:Record.outcome = "self_check_failed"; throw "self-check failed" }
+  $sc = Invoke-ChildScript "self-check.ps1" @("-Container", $owned, "-Workspace", $snap, "-OutDir", $out,
+    "-BudgetSeconds", "$BudgetSeconds", "-WatchdogStatePath", $wdState, "-OutputWatchStatePath", $owState,
+    "-RepoDir", $RepoDir, "-ApprovedCommit", $ApprovedCommit, "-AllowedFolder", $AllowedFolder, "-ResultPath", $scResult)
+  $script:Record.steps += "self-check $(Get-ExitText $sc)"
+  if ($sc.ExitCode -ne 0) { $script:Record.outcome = "self_check_failed"; throw "self-check failed" }
   if (-not (Test-WatchersAlive)) { $script:Record.outcome = "watcher_died_before_workload"; throw "a watcher is not running before the workload" }
 
-  # ── 8. Workload: stdout and stderr go to /out (QA1). Watchers are checked while the job is NotStarted or Running. ──
+  # ── 8. Workload: stdout and stderr go to /out (QA1). Watchers and the launcher's own deadline are checked while it runs. ──
   # The workload runs in its own process (workload-exec.ps1). Its state is polled, never waited on without a bound.
   # Its stdio goes to files, never to the launcher's stdout: an inherited pipe would keep a caller waiting after the
   # launcher has exited (the orphaned exec would hold the pipe open).
@@ -286,18 +319,20 @@ try {
     -ArgumentList (Join-ProcessArgs @("-NoProfile", "-File", (Join-Path $PSScriptRoot "workload-exec.ps1"), "-Container", $owned, "-Workload", $Workload))
   while (-not $exec.HasExited) {
     if (-not (Test-WatchersAlive)) { $watcherDied = $true; break }
+    if ((Get-ConfigBNowUtc) -ge $deadline) { $deadlineHit = $true; break }
     Start-Sleep -Milliseconds 500
   }
-  if ($watcherDied) {
-    $script:Record.steps += "a watcher exited while the workload was running (wd=$($wd.HasExited) ow=$($ow.HasExited))"
+  if ($watcherDied -or $deadlineHit) {
+    $script:Record.steps += if ($watcherDied) { "a watcher exited while the workload was running (wd=$($wd.HasExited) ow=$($ow.HasExited))" }
+      else { "the launcher's own deadline passed while both watchers were still running" }
     $teardown = Remove-OwnedContainer $owned
-    $script:Record.steps += "teardown after watcher death gone=$($teardown.gone) attempts=$($teardown.attempts)"
+    $script:Record.steps += "teardown during the workload $(Format-Teardown $teardown)"
   }
-  # Bounded wait. If the container is not confirmed gone, the exec may still run: do not wait for it (QA3-c).
-  $limit = if ($teardown -and -not $teardown.gone) { 15 } else { $BudgetSeconds + $script:ConfigBGraceSeconds + 120 }
+  # Bounded wait. If the container is not confirmed gone, the exec may still run: do not wait long for it (QA3-c).
+  $limit = if ($teardown -and -not $teardown.gone) { 15 } else { 60 }
   if (-not $exec.WaitForExit($limit * 1000)) {
     $abandoned = $true
-    Stop-Process -Id $exec.Id -Force -ErrorAction SilentlyContinue
+    try { $exec.Kill($true) } catch { }   # the tree: the docker exec client is a child of this process
     $script:Record.steps += "workload exec not finished after $limit s; its process was killed (container not claimed stopped)"
   } else {
     $workloadCode = $exec.ExitCode
@@ -307,18 +342,26 @@ try {
   if (-not $script:Record.outcome) { $script:Record.outcome = "launcher_error" }
   $script:Record.steps += "stopped: $($_.Exception.Message)"
 } finally {
+  # An error after the workload was started must not leave its process behind.
+  if ($exec -and -not $exec.HasExited) { try { $exec.Kill($true) } catch { } }
   # ── 9. Teardown by verified ID, once, confirmed. ──
   if ($owned -and -not $teardown) {
     $teardown = Remove-OwnedContainer $owned
-    $script:Record.steps += "teardown gone=$($teardown.gone) attempts=$($teardown.attempts) stop_exit=$($teardown.stop_exit) rm_exit=$($teardown.rm_exit)"
+    $script:Record.steps += "teardown $(Format-Teardown $teardown)"
   }
   $script:Record.teardown_confirmed = if ($teardown) { [bool]$teardown.gone } else { $null }
   # Watchers exit only after the container is gone. If it is not confirmed gone they keep retrying, and we do not wait.
   if (-not $owned -or ($teardown -and $teardown.gone)) {
-    foreach ($p in @($wd, $ow)) { if ($p) { [void]$p.WaitForExit(60000) } }
+    # One that is still running after that is stuck: it has nothing left to watch and is ended here (never an ok run).
+    foreach ($p in @($wd, $ow)) {
+      if ($p -and -not $p.WaitForExit(60000)) {
+        try { $p.Kill($true); [void]$p.WaitForExit(5000) } catch { }
+        $script:Record.steps += "watcher process $($p.Id) did not end after the container was gone; it was killed"
+      }
+    }
   }
-  $wdFinal = Read-ConfigBState $wdState
-  $owFinal = Read-ConfigBState $owState
+  $wdFinal = Read-FinalState $wdState
+  $owFinal = Read-FinalState $owState
   $script:Record.watchdog = [ordered]@{ status = (Get-Prop $wdFinal 'status'); exit_code = $(if ($wd -and $wd.HasExited) { $wd.ExitCode } else { $null }) }
   $script:Record.output_watch = [ordered]@{ status = (Get-Prop $owFinal 'status'); exit_code = $(if ($ow -and $ow.HasExited) { $ow.ExitCode } else { $null }) }
   $script:Record.watcher_exited_during_workload = $watcherDied
@@ -327,15 +370,15 @@ try {
   # ── 10. Outcome. Specific stops are checked before the generic watcher outcome. ──
   $snapAfterCode = $null
   if ($owned -and $teardown -and $teardown.gone) {
-    $null = & pwsh -NoProfile -File (Join-Path $PSScriptRoot "snapshot-check.ps1") -RepoDir $RepoDir -Commit $ApprovedCommit `
-      -AllowedFolder $AllowedFolder -SnapshotDir $snap 2>&1
-    $snapAfterCode = $LASTEXITCODE
-    $script:Record.steps += "snapshot after run exit=$snapAfterCode"
+    $after = Invoke-ChildScript "snapshot-check.ps1" @("-RepoDir", $RepoDir, "-Commit", $ApprovedCommit, "-AllowedFolder", $AllowedFolder, "-SnapshotDir", $snap)
+    $snapAfterCode = $after.ExitCode
+    $script:Record.steps += "snapshot after run $(Get-ExitText $after)"
   }
   if ($owned -and -not ($teardown -and $teardown.gone)) { $script:Record.outcome = "teardown_unconfirmed" }
   elseif (-not $script:Record.outcome) {
     if ($script:Record.watchdog.status -ceq 'timeout') { $script:Record.outcome = "timeout" }
     elseif ($script:Record.output_watch.status -ceq 'output_limit_exceeded') { $script:Record.outcome = "output_limit_exceeded" }
+    elseif ($deadlineHit) { $script:Record.outcome = "launcher_deadline" }
     elseif ($watcherDied) { $script:Record.outcome = "watcher_died" }
     elseif ($abandoned) { $script:Record.outcome = "workload_abandoned" }
     elseif (-not ($script:Record.watchdog.status -ceq 'exited' -and $script:Record.watchdog.exit_code -eq 0 -and
