@@ -5,6 +5,7 @@
  */
 
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
+import { fileURLToPath } from "node:url";
 
 const BROKER_PORT = 17899;
 const BROKER_URL = `http://127.0.0.1:${BROKER_PORT}`;
@@ -25,7 +26,7 @@ async function post(path: string, body: any): Promise<any> {
 }
 
 beforeAll(async () => {
-  const brokerPath = new URL("../broker.ts", import.meta.url).pathname;
+  const brokerPath = fileURLToPath(new URL("../broker.ts", import.meta.url));
   const tmpDb = `/tmp/multiagents-knowledge-test-${Date.now()}.db`;
   brokerProc = Bun.spawn(["bun", brokerPath], {
     env: { ...process.env, MULTIAGENTS_PORT: String(BROKER_PORT), MULTIAGENTS_DB: tmpDb },

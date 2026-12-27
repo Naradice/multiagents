@@ -7,6 +7,7 @@
  */
 
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
+import { fileURLToPath } from "node:url";
 
 const BROKER_PORT = 17899;
 const DASHBOARD_PORT = 17900;
@@ -31,7 +32,7 @@ async function brokerPost(path: string, body: any): Promise<any> {
 
 beforeAll(async () => {
   // Start broker on test port
-  const brokerPath = new URL("../broker.ts", import.meta.url).pathname;
+  const brokerPath = fileURLToPath(new URL("../broker.ts", import.meta.url));
   const tmpDb = `/tmp/multiagents-web-dash-test-${Date.now()}.db`;
   brokerProc = Bun.spawn(["bun", brokerPath], {
     env: { ...process.env, MULTIAGENTS_PORT: String(BROKER_PORT), MULTIAGENTS_DB: tmpDb },
@@ -63,7 +64,7 @@ beforeAll(async () => {
   });
 
   // Start web dashboard
-  const dashPath = new URL("../dashboard/server.ts", import.meta.url).pathname;
+  const dashPath = fileURLToPath(new URL("../dashboard/server.ts", import.meta.url));
   dashboardProc = Bun.spawn(["bun", dashPath, "dash-test-session"], {
     env: {
       ...process.env,

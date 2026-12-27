@@ -5,12 +5,13 @@
  */
 
 import { test, expect, describe, afterEach } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AntigravityDriver, buildAntigravityArgs, EARLY_EVENT_LIMIT } from "../orchestrator/antigravity-driver.ts";
 
-const FAKE = new URL("./fakes/fake-agy.ts", import.meta.url).pathname;
+const FAKE = fileURLToPath(new URL("./fakes/fake-agy.ts", import.meta.url));
 const drivers: AntigravityDriver[] = [];
 
 afterEach(async () => {
@@ -180,7 +181,10 @@ describe("AntigravityDriver turns", () => {
     expect((await next).content).toBe("done: after the failure\n");
   });
 
-  test("a result that arrives after the exit settles only its own turn, not the prompts queued behind it", async () => {
+  // Windows: when the host exits, its stdout pipe hits EOF at once (~20 ms) even while a grandchild that inherited
+  // stdout is still alive, so a result printed after the exit never arrives (checked with a standalone repro).
+  // On Linux the pipe stays open until the grandchild closes it, so the scenario runs there.
+  test.skipIf(process.platform === "win32")("a result that arrives after the exit settles only its own turn, not the prompts queued behind it", async () => {
     const { driver } = await spawnFake();
     const first = driver.send("SLEEP:300 DIEAFTER", { echoTimeoutMs: Infinity });
     const second = driver.send("never started", { echoTimeoutMs: Infinity });

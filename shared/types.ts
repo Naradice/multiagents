@@ -11,6 +11,8 @@ export type PeerId = string;
 
 /** Supported agent CLI types */
 export type AgentType = "claude" | "codex" | "gemini" | "antigravity" | "custom";
+/** Agent types the orchestrator can launch (`custom` slots are never spawned). */
+export type LaunchableAgentType = Exclude<AgentType, "custom">;
 
 /** Message types for routing and formatting */
 export type MessageType =

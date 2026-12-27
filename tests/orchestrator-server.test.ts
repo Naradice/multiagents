@@ -4,6 +4,7 @@
  */
 
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,7 +12,7 @@ import { McpStdioClient } from "./helpers/mcp-stdio-client.ts";
 
 const BROKER_PORT = 17907;
 const BROKER_URL = `http://127.0.0.1:${BROKER_PORT}`;
-const ORCHESTRATOR = new URL("../orchestrator/orchestrator-server.ts", import.meta.url).pathname;
+const ORCHESTRATOR = fileURLToPath(new URL("../orchestrator/orchestrator-server.ts", import.meta.url));
 const SESSION_ID = `orch-port-probe-${Date.now()}`;
 let brokerProc: import("bun").Subprocess | null = null;
 let client: McpStdioClient | null = null;
@@ -24,7 +25,7 @@ async function post(path: string, body: unknown): Promise<any> {
 
 beforeAll(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-server-"));
-  const brokerPath = new URL("../broker.ts", import.meta.url).pathname;
+  const brokerPath = fileURLToPath(new URL("../broker.ts", import.meta.url));
   brokerProc = Bun.spawn(["bun", brokerPath], {
     env: { ...process.env, MULTIAGENTS_PORT: String(BROKER_PORT), MULTIAGENTS_DB: path.join(tmpDir, "peers.db") },
     stdout: "ignore", stderr: "ignore",

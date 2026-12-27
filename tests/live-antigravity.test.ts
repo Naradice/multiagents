@@ -18,6 +18,7 @@
  */
 
 import { test, expect, describe, beforeAll, afterAll } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -32,7 +33,7 @@ const LIVE_WITH_CODEX = LIVE && (await detectAgent("codex")).available;
 const BROKER_PORT = 17912;
 const BROKER_URL = `http://127.0.0.1:${BROKER_PORT}`;
 const MCP_CONFIG = antigravityMcpConfigPath();
-const ORCHESTRATOR = new URL("../orchestrator/orchestrator-server.ts", import.meta.url).pathname;
+const ORCHESTRATOR = fileURLToPath(new URL("../orchestrator/orchestrator-server.ts", import.meta.url));
 let brokerProc: import("bun").Subprocess | null = null;
 const CODEX_CONFIG = path.join(os.homedir(), ".codex", "config.toml");
 /** Temp-dir prefix of the mixed-team project; Codex writes a trust entry for that path into its config. */
@@ -79,7 +80,7 @@ beforeAll(async () => {
   if (!LIVE) return;
   mcpConfigBackup = fs.existsSync(MCP_CONFIG) ? fs.readFileSync(MCP_CONFIG, "utf-8") : null;
   if (LIVE_WITH_CODEX && fs.existsSync(CODEX_CONFIG)) codexConfigBackup = fs.readFileSync(CODEX_CONFIG, "utf-8");
-  const brokerPath = new URL("../broker.ts", import.meta.url).pathname;
+  const brokerPath = fileURLToPath(new URL("../broker.ts", import.meta.url));
   brokerProc = Bun.spawn(["bun", brokerPath], {
     env: { ...process.env, MULTIAGENTS_PORT: String(BROKER_PORT), MULTIAGENTS_DB: `/tmp/multiagents-live-agy-${Date.now()}.db` },
     stdout: "pipe", stderr: "pipe",

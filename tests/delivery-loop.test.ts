@@ -8,6 +8,7 @@
  */
 
 import { test, expect, beforeAll, afterAll, afterEach, describe } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -19,9 +20,9 @@ import { deliverPendingMessages, formatForwardedMessages, type DriverSlot } from
 
 const BROKER_PORT = 17903;
 const BROKER_URL = `http://127.0.0.1:${BROKER_PORT}`;
-const FAKE_CLAUDE = new URL("./fakes/fake-claude.ts", import.meta.url).pathname;
-const FAKE_CODEX = new URL("./fakes/fake-codex-app-server.ts", import.meta.url).pathname;
-const FAKE_AGY = new URL("./fakes/fake-agy.ts", import.meta.url).pathname;
+const FAKE_CLAUDE = fileURLToPath(new URL("./fakes/fake-claude.ts", import.meta.url));
+const FAKE_CODEX = fileURLToPath(new URL("./fakes/fake-codex-app-server.ts", import.meta.url));
+const FAKE_AGY = fileURLToPath(new URL("./fakes/fake-agy.ts", import.meta.url));
 const brokerClient = new BrokerClient(BROKER_URL);
 let brokerProc: import("bun").Subprocess | null = null;
 let counter = 0;
@@ -50,7 +51,7 @@ async function waitFor(cond: () => boolean | Promise<boolean>, timeoutMs = 5000)
 }
 
 beforeAll(async () => {
-  const brokerPath = new URL("../broker.ts", import.meta.url).pathname;
+  const brokerPath = fileURLToPath(new URL("../broker.ts", import.meta.url));
   brokerProc = Bun.spawn(["bun", brokerPath], {
     env: { ...process.env, MULTIAGENTS_PORT: String(BROKER_PORT), MULTIAGENTS_DB: `/tmp/multiagents-delivery-loop-${Date.now()}.db` },
     stdout: "pipe", stderr: "pipe",

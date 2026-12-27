@@ -8,13 +8,14 @@
  */
 
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { fileURLToPath } from "node:url";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { rewriteCodexMcpConfig, codexThreadConfigFor, codexSandboxMode, launchAgent } from "../orchestrator/launcher.ts";
 import { respawnAgent } from "../orchestrator/recovery.ts";
 
-const FAKE_CODEX = new URL("./fakes/fake-codex-app-server.ts", import.meta.url).pathname;
+const FAKE_CODEX = fileURLToPath(new URL("./fakes/fake-codex-app-server.ts", import.meta.url));
 const PEER = { args: ["/install/cli.ts", "mcp-server", "--agent-type", "codex"], port: null as string | null };
 const DISABLE_STANDALONE = { "mcp_servers.multiagents.enabled": false };
 

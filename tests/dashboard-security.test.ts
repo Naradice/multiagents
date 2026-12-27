@@ -10,9 +10,15 @@ import {
   isPathWithinRoot,
   timingSafeTokenEqual,
   verifyDashboardRequest,
+  type GuardResult,
 } from "../dashboard/security.ts";
 
 const tempDirs: string[] = [];
+
+// Status code of a rejected guard result (the guard returns { ok: true } when allowed).
+function guardStatus(result: GuardResult): number | null {
+  return result.ok ? null : result.status;
+}
 
 function makeTempDir(prefix = "dash-sec-"): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -38,14 +44,16 @@ describe("dashboard/security unit checks", () => {
     expect(isAllowedLoopbackHost("")).toBe(false);
   });
 
-  test("isAllowedOrigin blocks cross-origin and non-http schemes", () => {
-    expect(isAllowedOrigin(null, "127.0.0.1:7990")).toBe(true);
-    expect(isAllowedOrigin("http://127.0.0.1:7990", "127.0.0.1:7990")).toBe(true);
-    expect(isAllowedOrigin("http://localhost:7990", "127.0.0.1:7990")).toBe(true);
-    expect(isAllowedOrigin("https://evil.example", "127.0.0.1:7990")).toBe(false);
-    expect(isAllowedOrigin("http://192.168.1.50:7990", "127.0.0.1:7990")).toBe(false);
-    expect(isAllowedOrigin("null", "127.0.0.1:7990")).toBe(false);
-    expect(isAllowedOrigin("javascript:alert(1)", "127.0.0.1:7990")).toBe(false);
+  test("isAllowedOrigin allows an absent Origin and any loopback Origin port, blocks other origins and schemes", () => {
+    expect(isAllowedOrigin(null)).toBe(true);
+    expect(isAllowedOrigin("http://127.0.0.1:7990")).toBe(true);
+    // Port is not checked: the Host guard pins the dashboard port, and the token guard covers the rest.
+    expect(isAllowedOrigin("http://127.0.0.1:9999")).toBe(true);
+    expect(isAllowedOrigin("http://localhost:7990")).toBe(true);
+    expect(isAllowedOrigin("https://evil.example")).toBe(false);
+    expect(isAllowedOrigin("http://192.168.1.50:7990")).toBe(false);
+    expect(isAllowedOrigin("null")).toBe(false);
+    expect(isAllowedOrigin("javascript:alert(1)")).toBe(false);
   });
 
   test("timingSafeTokenEqual and extractRequestToken", () => {
@@ -55,9 +63,9 @@ describe("dashboard/security unit checks", () => {
     expect(timingSafeTokenEqual(null, "abc")).toBe(false);
 
     const url = new URL("http://127.0.0.1:7990/api/sessions?token=qtok");
-    expect(extractRequestToken(new Request(url, { headers: { "X-Multiagents-Token": "htok" } }), url)).toBe("htok");
-    expect(extractRequestToken(new Request(url, { headers: { Authorization: "Bearer btok" } }), url)).toBe("btok");
-    expect(extractRequestToken(new Request(url), url)).toBe("qtok");
+    expect(extractRequestToken(new Request(url.href, { headers: { "X-Multiagents-Token": "htok" } }), url)).toBe("htok");
+    expect(extractRequestToken(new Request(url.href, { headers: { Authorization: "Bearer btok" } }), url)).toBe("btok");
+    expect(extractRequestToken(new Request(url.href), url)).toBe("qtok");
   });
 
   test("hasJsonContentType requires application/json", () => {
@@ -72,14 +80,14 @@ describe("dashboard/security unit checks", () => {
     const url = new URL("http://127.0.0.1:7990/api/sessions/create");
 
     // Bad Host -> 403
-    const badHost = new Request(url, {
+    const badHost = new Request(url.href, {
       method: "POST",
       headers: { Host: "evil.com:7990", "Content-Type": "application/json", "X-Multiagents-Token": token },
     });
-    expect(verifyDashboardRequest(badHost, url, token)?.status).toBe(403);
+    expect(guardStatus(verifyDashboardRequest(badHost, url, token))).toBe(403);
 
     // Cross-origin -> 403
-    const badOrigin = new Request(url, {
+    const badOrigin = new Request(url.href, {
       method: "POST",
       headers: {
         Host: "127.0.0.1:7990",
@@ -88,10 +96,10 @@ describe("dashboard/security unit checks", () => {
         "X-Multiagents-Token": token,
       },
     });
-    expect(verifyDashboardRequest(badOrigin, url, token)?.status).toBe(403);
+    expect(guardStatus(verifyDashboardRequest(badOrigin, url, token))).toBe(403);
 
     // Simple-request CSRF text/plain -> 415
-    const badCt = new Request(url, {
+    const badCt = new Request(url.href, {
       method: "POST",
       headers: {
         Host: "127.0.0.1:7990",
@@ -100,10 +108,10 @@ describe("dashboard/security unit checks", () => {
         "X-Multiagents-Token": token,
       },
     });
-    expect(verifyDashboardRequest(badCt, url, token)?.status).toBe(415);
+    expect(guardStatus(verifyDashboardRequest(badCt, url, token))).toBe(415);
 
     // Missing token -> 401
-    const noToken = new Request(url, {
+    const noToken = new Request(url.href, {
       method: "POST",
       headers: {
         Host: "127.0.0.1:7990",
@@ -111,10 +119,10 @@ describe("dashboard/security unit checks", () => {
         "Content-Type": "application/json",
       },
     });
-    expect(verifyDashboardRequest(noToken, url, token)?.status).toBe(401);
+    expect(guardStatus(verifyDashboardRequest(noToken, url, token))).toBe(401);
 
     // Valid request -> { ok: true }
-    const okReq = new Request(url, {
+    const okReq = new Request(url.href, {
       method: "POST",
       headers: {
         Host: "127.0.0.1:7990",

@@ -17,7 +17,7 @@ import type { Subprocess } from "bun";
 import * as fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { BrokerClient } from "../shared/broker-client.ts";
-import type { AgentLaunchConfig, AgentType } from "../shared/types.ts";
+import type { AgentLaunchConfig, AgentType, LaunchableAgentType } from "../shared/types.ts";
 import { log, ensureGitRoot, slugify, formatDuration, safeJsonParse } from "../shared/utils.ts";
 import {
   GUARDRAIL_CHECK_INTERVAL,
@@ -77,8 +77,7 @@ interface LaunchedAgent {
 }
 
 /** Launch APIs accept these; `custom` slots are never spawned by the orchestrator. */
-const LAUNCHABLE_AGENT_TYPES = ["claude", "codex", "antigravity", "gemini"] as const satisfies readonly AgentType[];
-type LaunchableAgentType = typeof LAUNCHABLE_AGENT_TYPES[number];
+const LAUNCHABLE_AGENT_TYPES = ["claude", "codex", "antigravity", "gemini"] as const satisfies readonly LaunchableAgentType[];
 
 function driverLabel(result: LaunchedAgent): string {
   if (result.codexDriver) return ", CodexDriver";
@@ -1019,7 +1018,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
       // ---- add_agent ----
       case "add_agent": {
-        const raw = args as AgentConfigInput & { session_id: string };
+        const raw = args as unknown as AgentConfigInput & { session_id: string };
         const session = await brokerClient.getSession(raw.session_id);
         let config: AgentLaunchConfig;
         try {
