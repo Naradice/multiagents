@@ -27,7 +27,7 @@ function Expect-Throw([scriptblock]$Body, [string]$Pattern) {
   throw "did not throw (expected /$Pattern/)"
 }
 function Git-T([string]$Dir, [string[]]$GitArgs) {
-  $o = & git -C $Dir -c core.autocrlf=false -c user.name=t -c user.email=t@example.invalid @GitArgs 2>&1
+  $o = & git -C $Dir -c core.autocrlf=false -c core.protectNTFS=false -c user.name=t -c user.email=t@example.invalid @GitArgs 2>&1
   if ($LASTEXITCODE -ne 0) { throw "git $($GitArgs -join ' ') failed: $o" }
   return ($o | ForEach-Object { "$_" }) -join "`n"
 }
@@ -138,7 +138,7 @@ Check "good snapshot still passes after the rejections (no state carried over)" 
 # snapshot of base is the snapshot in every case (the tree check runs before the snapshot is read).
 $goodSnap = New-Snap $base "forTree"
 function New-BadCommit([string]$Name, [scriptblock]$Add) {
-  Git-T $repo @("checkout", "-q", "-B", "case-$Name", $base) | Out-Null
+  Git-T $repo @("checkout", "-q", "-f", "-B", "case-$Name", $base) | Out-Null
   & $Add   # each case stages what it needs (add -A would drop index-only entries such as a symlink)
   Git-T $repo @("commit", "-q", "--allow-empty", "-m", $Name) | Out-Null
   return (Git-T $repo @("rev-parse", "HEAD")).Trim()
@@ -202,6 +202,213 @@ Check "checker process: exit 0 and PASS on the good snapshot; exit 1 and FAIL on
   $after = (Get-ChildItem -LiteralPath $repo -Force -Recurse | ForEach-Object { $_.FullName }) -join "`n"
   Assert-True ($before -ceq $after) "checker changed the repo folder"
   Assert-True ((Git-T $repo @("status", "--porcelain")) -ceq $statusBefore) "checker changed git status"
+}
+
+# ── QA revision 2026-12-27 (on 66f5165). Each case below must FAIL on 66f5165 and PASS on the fix. ──
+
+function Set-RawFile([string]$Path, [string]$Text) {
+  # The \\?\ form writes the name exactly as given (a trailing dot, a space, a device name). Own helper, so this
+  # file runs the same against an older snapshot.ps1.
+  # Paths passed here are already absolute (no GetFullPath: it would rewrite a name such as NUL).
+  [System.IO.File]::WriteAllText('\\?\' + $Path, $Text)
+}
+function Get-BlobOid([string]$Text) {
+  $f = Join-Path $WorkDir ("blob-" + [guid]::NewGuid().ToString("N") + ".bin")
+  [System.IO.File]::WriteAllBytes($f, [Text.Encoding]::UTF8.GetBytes($Text))
+  return (Git-T $repo @("hash-object", "-w", $f)).Trim()
+}
+function Copy-PkgSnap([string]$Name) {
+  $dest = Join-Path $WorkDir "pkgsnap-$Name"
+  if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+  Copy-Item -LiteralPath $goodSnap -Destination $dest -Recurse
+  return $dest
+}
+
+# Setup: an evil commit that differs from base only in pkg/a.txt, and its exact snapshot.
+$script:evil = $null
+$script:snapEvil = $null
+Check "setup: evil commit (pkg/a.txt changed) and its snapshot" {
+  Git-T $repo @("checkout", "-q", "-f", "-B", "qa-evil", $base) | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $repo "pkg/a.txt"), "EVIL`n")
+  Git-T $repo @("commit", "-q", "-am", "evil") | Out-Null
+  $script:evil = (Git-T $repo @("rev-parse", "HEAD")).Trim()
+  $script:snapEvil = New-Snap $script:evil "evil"
+  Git-T $repo @("checkout", "-q", "-f", "-B", "qa-base", $base) | Out-Null
+}
+
+# ── QA1: replace refs and GIT_* environment must not change what is read ──
+Check "QA1a: a replace ref on the approved commit is ignored (evil snapshot rejected)" {
+  Git-T $repo @("replace", $base, $script:evil) | Out-Null
+  try { Expect-Throw { Test-Snap $script:snapEvil $base } 'content differs: a\.txt' }
+  finally { Git-T $repo @("replace", "-d", $base) | Out-Null }
+}
+Check "QA1b: a replace ref on the approved tree is ignored" {
+  $tBase = (Git-T $repo @("rev-parse", "$base`:pkg")).Trim(); $tEvil = (Git-T $repo @("rev-parse", "$($script:evil)`:pkg")).Trim()
+  Git-T $repo @("replace", $tBase, $tEvil) | Out-Null
+  try { Expect-Throw { Test-Snap $script:snapEvil $base } 'content differs: a\.txt' }
+  finally { Git-T $repo @("replace", "-d", $tBase) | Out-Null }
+}
+Check "QA1c: a replace ref on an approved blob is ignored" {
+  $bBase = (Git-T $repo @("rev-parse", "$base`:pkg/a.txt")).Trim(); $bEvil = (Git-T $repo @("rev-parse", "$($script:evil)`:pkg/a.txt")).Trim()
+  Git-T $repo @("replace", $bBase, $bEvil) | Out-Null
+  try { Expect-Throw { Test-Snap $script:snapEvil $base } 'content differs: a\.txt' }
+  finally { Git-T $repo @("replace", "-d", $bBase) | Out-Null }
+}
+Check "QA1d: a custom replace ref (GIT_REPLACE_REF_BASE) is ignored" {
+  Git-T $repo @("update-ref", "refs/custom-rep/$base", $script:evil) | Out-Null
+  $saved = $env:GIT_REPLACE_REF_BASE
+  try {
+    $env:GIT_REPLACE_REF_BASE = 'refs/custom-rep/'
+    Expect-Throw { Test-Snap $script:snapEvil $base } 'content differs: a\.txt'
+  } finally {
+    $env:GIT_REPLACE_REF_BASE = $saved
+    if ($null -eq $saved) { Remove-Item Env:GIT_REPLACE_REF_BASE -ErrorAction SilentlyContinue }
+    Git-T $repo @("update-ref", "-d", "refs/custom-rep/$base") | Out-Null
+  }
+}
+Check "QA1e: GIT_DIR pointing at another repo cannot supply the approved commit" {
+  $evilRepo = Join-Path $WorkDir "evil-repo"
+  if (Test-Path -LiteralPath $evilRepo) { Remove-Item -LiteralPath $evilRepo -Recurse -Force }   # a re-run starts clean
+  New-Item -ItemType Directory -Path (Join-Path $evilRepo "pkg") -Force | Out-Null
+  Git-T $evilRepo @("init", "-q") | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $evilRepo "pkg/a.txt"), "EVIL2`n")
+  Git-T $evilRepo @("add", "-A") | Out-Null
+  Git-T $evilRepo @("commit", "-q", "-m", "e") | Out-Null
+  $e = (Git-T $evilRepo @("rev-parse", "HEAD")).Trim()
+  $snapE = Join-Path $WorkDir "snap-genv\pkg"
+  New-Item -ItemType Directory -Path $snapE -Force | Out-Null
+  [System.IO.File]::WriteAllText((Join-Path $snapE "a.txt"), "EVIL2`n")
+  $env:GIT_DIR = (Join-Path $evilRepo ".git")
+  try { Expect-Throw { Test-ConfigBSnapshot -SnapshotDir $snapE -RepoDir $repo -Commit $e -AllowedFolder "pkg" } 'is not a commit' }
+  finally { Remove-Item Env:GIT_DIR -ErrorAction SilentlyContinue }
+}
+Check "QA1f: GIT_OBJECT_DIRECTORY / GIT_ALTERNATE_OBJECT_DIRECTORIES cannot supply the commit" {
+  $evilRepo = Join-Path $WorkDir "evil-repo"
+  $e = (Git-T $evilRepo @("rev-parse", "HEAD")).Trim()
+  $snapE = Join-Path $WorkDir "snap-genv\pkg"
+  $env:GIT_ALTERNATE_OBJECT_DIRECTORIES = (Join-Path $evilRepo ".git\objects")
+  try { Expect-Throw { Test-ConfigBSnapshot -SnapshotDir $snapE -RepoDir $repo -Commit $e -AllowedFolder "pkg" } 'is not a commit' }
+  finally { Remove-Item Env:GIT_ALTERNATE_OBJECT_DIRECTORIES -ErrorAction SilentlyContinue }
+  $env:GIT_OBJECT_DIRECTORY = (Join-Path $evilRepo ".git\objects")
+  try { Expect-Throw { Test-ConfigBSnapshot -SnapshotDir $snapE -RepoDir $repo -Commit $e -AllowedFolder "pkg" } 'is not a commit' }
+  finally { Remove-Item Env:GIT_OBJECT_DIRECTORY -ErrorAction SilentlyContinue }
+}
+
+# ── QA1g: an annotated tag object is not a commit (cat-file ^{commit} used to peel it) ──
+Check "QA1g: an annotated tag id is refused as the approved commit" {
+  Git-T $repo @("tag", "-a", "qa-tag", "-m", "qa", $base) | Out-Null
+  try {
+    $tagSha = (Git-T $repo @("rev-parse", "refs/tags/qa-tag")).Trim()
+    Expect-Throw { Test-Snap $goodSnap $tagSha } 'is not a commit'
+  } finally { Git-T $repo @("tag", "-d", "qa-tag") | Out-Null }
+}
+
+# ── QA2: names Windows would rewrite (trailing dot, device name) must be refused, not hashed as another file ──
+$script:oidGood = $null
+$script:oidEmpty = $null
+Check "QA2 setup: blobs for 'good' and empty content" {
+  $script:oidGood = Get-BlobOid "good`n"
+  $script:oidEmpty = Get-BlobOid ""
+}
+Check "QA2a: approved tree holds 'foo' and 'foo.'; snapshot's 'foo.' differs: refused (trailing dot)" {
+  Git-T $repo @("checkout", "-q", "-f", "-B", "qa-dot", $base) | Out-Null
+  Git-T $repo @("update-index", "--add", "--cacheinfo", "100644,$($script:oidGood),pkg/foo") | Out-Null
+  Git-T $repo @("update-index", "--add", "--cacheinfo", "100644,$($script:oidGood),pkg/foo.") | Out-Null
+  Git-T $repo @("commit", "-q", "--allow-empty", "-m", "dot") | Out-Null
+  $c = (Git-T $repo @("rev-parse", "HEAD")).Trim()
+  $snap = Copy-PkgSnap "dot"
+  [System.IO.File]::WriteAllText((Join-Path $snap "foo"), "good`n")
+  Set-RawFile (Join-Path $snap "foo.") "EVIL_VISIBLE`n"
+  Expect-Throw { Test-Snap $snap $c } 'Windows would rewrite'
+}
+Check "QA2b: approved tree holds a device name 'NUL'; snapshot's NUL differs: refused (reserved name)" {
+  Git-T $repo @("checkout", "-q", "-f", "-B", "qa-nul", $base) | Out-Null
+  Git-T $repo @("update-index", "--add", "--cacheinfo", "100644,$($script:oidEmpty),pkg/NUL") | Out-Null
+  Git-T $repo @("commit", "-q", "--allow-empty", "-m", "nul") | Out-Null
+  $c = (Git-T $repo @("rev-parse", "HEAD")).Trim()
+  $snap = Copy-PkgSnap "nul"
+  Set-RawFile (Join-Path $snap "NUL") "EVIL_IN_NUL_FILE`n"
+  Expect-Throw { Test-Snap $snap $c } 'reserved device name'
+}
+Check "QA2c: a snapshot file with a trailing space is refused (not read as the name without the space)" {
+  $snap = Copy-PkgSnap "space"
+  Set-RawFile (Join-Path $snap "a.txt ") "EVIL`n"
+  Expect-Throw { Test-Snap $snap $base } 'Windows would rewrite'
+}
+
+# ── QA3: hard links ──
+Check "QA3: a snapshot file that is a hard link to a file outside the snapshot is refused" {
+  $snap = Copy-PkgSnap "hardlink"
+  $ext = Join-Path $WorkDir "external-hl.txt"
+  [System.IO.File]::WriteAllText($ext, "alpha`n")
+  Remove-Item -LiteralPath (Join-Path $snap "a.txt") -Force
+  New-Item -ItemType HardLink -Path (Join-Path $snap "a.txt") -Target $ext | Out-Null
+  Expect-Throw { Test-Snap $snap $base } 'hard links'
+}
+
+# ── QA4: alternate data streams (file, folder, snapshot root) ──
+Check "QA4a: an alternate data stream on a file is refused" {
+  $snap = Copy-PkgSnap "ads-file"
+  Set-RawFile (Join-Path $snap "a.txt:secret") "hidden payload"
+  Expect-Throw { Test-Snap $snap $base } "alternate data stream '[^']*secret"
+}
+Check "QA4b: an alternate data stream on a folder is refused" {
+  $snap = Copy-PkgSnap "ads-dir"
+  Set-RawFile (Join-Path $snap "sub:secret") "hidden payload"
+  Expect-Throw { Test-Snap $snap $base } "alternate data stream '[^']*secret"
+}
+Check "QA4c: an alternate data stream on the snapshot root is refused" {
+  $snap = Copy-PkgSnap "ads-root"
+  Set-RawFile "$snap`:secret" "hidden payload"
+  Expect-Throw { Test-Snap $snap $base } "alternate data stream '[^']*secret"
+}
+
+# ── QA5: invalid UTF-8 in the tree must be refused, not replaced by U+FFFD ──
+Check "QA5: a tree path that is not valid UTF-8 is refused (not replaced)" {
+  Git-T $repo @("checkout", "-q", "-f", "-B", "qa-utf8", $base) | Out-Null
+  $prefix = [Text.Encoding]::ASCII.GetBytes("100644 $($script:oidGood)`tpkg/bad")
+  $line = [byte[]]($prefix + [byte]0x80 + [Text.Encoding]::ASCII.GetBytes(".txt`n"))
+  $info = Join-Path $WorkDir "index-info.txt"
+  [System.IO.File]::WriteAllBytes($info, $line)
+  $o = & cmd /c "git -C ""$repo"" update-index --index-info < ""$info""" 2>&1
+  if ($LASTEXITCODE -ne 0) { throw "update-index --index-info failed: $o" }
+  Git-T $repo @("commit", "-q", "--allow-empty", "-m", "utf8") | Out-Null
+  $c = (Git-T $repo @("rev-parse", "HEAD")).Trim()
+  $snap = Copy-PkgSnap "utf8"
+  [System.IO.File]::WriteAllText((Join-Path $snap ("bad" + [char]0xFFFD + ".txt")), "good`n")
+  Expect-Throw { Test-Snap $snap $c } 'not valid UTF-8'
+}
+
+# ── QA6: relative paths and drive roots ──
+Check "QA6a: relative RepoDir and SnapshotDir resolve from PowerShell's location (process directory differs)" {
+  $dirA = Join-Path $WorkDir "cwd-a"; $dirB = Join-Path $WorkDir "cwd-b"
+  foreach ($d in @($dirA, $dirB)) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+  New-Item -ItemType Directory -Path $dirA, $dirB -Force | Out-Null
+  New-Item -ItemType Directory -Path (Join-Path $dirA "r") -Force | Out-Null
+  Git-T (Join-Path $dirA "r") @("init", "-q") | Out-Null       # dirA\r is a repo without the approved commit
+  & git clone -q $repo (Join-Path $dirB "r") 2>&1 | Out-Null
+  $snapB = Join-Path $dirB "snap"
+  Copy-Item -LiteralPath $goodSnap -Destination $snapB -Recurse
+  $savedDir = [Environment]::CurrentDirectory; $savedLoc = (Get-Location).Path
+  try {
+    [Environment]::CurrentDirectory = (Join-Path $dirA "r")
+    Set-Location $dirB
+    $msg = Test-ConfigBSnapshot -SnapshotDir ".\snap" -RepoDir ".\r" -Commit $base -AllowedFolder "pkg"
+    Assert-True ($msg -match '4 file\(s\)') "message: $msg"
+  } finally { Set-Location $savedLoc; [Environment]::CurrentDirectory = $savedDir }
+}
+Check "QA6b: SnapshotDir 'X:\' (a drive root) lists the root, not the drive's current folder" {
+  $used = [IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name[0] }
+  $letter = @('X','W','V','U','T','S','R','Q') | Where-Object { $used -notcontains [char]$_ } | Select-Object -First 1
+  if (-not $letter) { $script:skipped++; Write-Host "     skipped: no free drive letter for subst"; return }
+  $srRoot = Copy-PkgSnap "root"          # the snapshot's root holds exactly the approved folder's files
+  [System.IO.File]::WriteAllText((Join-Path $srRoot "extra_root.txt"), "x`n")
+  & subst "$letter`:" $srRoot | Out-Null
+  $savedLoc = (Get-Location).Path
+  try {
+    Set-Location "$letter`:\sub"
+    Expect-Throw { Test-ConfigBSnapshot -SnapshotDir "$letter`:\" -RepoDir $repo -Commit $base -AllowedFolder "pkg" } 'extra file: extra_root\.txt'
+  } finally { Set-Location $savedLoc; & subst "$letter`:" /d | Out-Null }
 }
 
 Write-Host ""
