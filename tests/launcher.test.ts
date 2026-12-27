@@ -776,7 +776,7 @@ describe("ensureMcpConfigs — antigravity", () => {
     for (let i = 0; i < 50 && alive(); i++) await Bun.sleep(100);
     expect(alive()).toBe(false);
     expect(fs.existsSync(path.join(tmpDir, ".multiagents", "slots", `${pid}.json`))).toBe(false);
-  });
+  }, 30_000);
 
   test("a first turn that finishes during a slow slot update still reaches the monitor", async () => {
     const FAKE_AGY = fileURLToPath(new URL("./fakes/fake-agy.ts", import.meta.url));

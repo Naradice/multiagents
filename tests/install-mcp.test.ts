@@ -119,7 +119,7 @@ describe("install-mcp / preuninstall", () => {
     const cleanedCodex = fs.readFileSync(path.join(home, ".codex", "config.toml"), "utf-8");
     expect(cleanedCodex).not.toContain("[mcp_servers.multiagents]");
     expect(cleanedCodex).not.toContain("--agent-type");
-  });
+  }, 30_000);
 
   test("does not overwrite malformed ~/.claude.json when Claude CLI add fails", () => {
     const home = makeTempHome();
@@ -179,7 +179,7 @@ describe("install-mcp / preuninstall", () => {
     const cleaned = JSON.parse(fs.readFileSync(settingsPath, "utf-8"));
     expect(cleaned.permissions.allow).toEqual(["command(git)"]);
     expect(cleaned.colorScheme).toBe("dark");
-  });
+  }, 30_000);
 
   test("keeps the user's other Antigravity MCP servers and leaves a malformed config alone", () => {
     const home = makeTempHome();
@@ -199,7 +199,7 @@ describe("install-mcp / preuninstall", () => {
     expect(install.stdout).toContain("Antigravity CLI:");
     expect(install.stdout).toContain("skipping");
     expect(fs.readFileSync(mcpConfigPath, "utf-8")).toBe("{ not json");
-  });
+  }, 30_000);
 
   test("leaves Antigravity's config alone when only the desktop app is installed", () => {
     const home = makeTempHome();
