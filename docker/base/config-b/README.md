@@ -57,6 +57,19 @@ mutants are caught. The gate file location is not decided.
    check without throwing (S2). 10b anchors the name with `^[^=]*`, so a benign value that mentions a token word passes (S3).
 5. Note: the real-container runs (R1, R2-real, E5, E7, S3, self-check) need a local Docker. Gate record: `-GatePath`.
 
+## Third QA revision (2026-12-27, head 78d443c)
+
+1. 3d tmpfs (required 1): each mount's options are split on `,` and checked against an allowlist (`Test-ConfigBTmpfsOption`).
+   Allowed: `rw` (required), one `size=` equal to the expected value (`256m` for `/tmp`, `64m` for `/home/agent`),
+   optional `mode=1777`, and optional `nosuid`/`nodev`/`noexec`. A repeated key, an empty token, or any other option
+   (`nr_blocks`, `nr_inodes`, `exec`, `suid`, `dev`, `ro`, ...) fails. Tests T1 (unit), T2-real (`size=256m,size=2g` in a real container).
+2. Missing fields (required 2): `Tmpfs`, `Privileged`, `ReadonlyRootfs`, `CapAdd`, `CapDrop` and `SecurityOpt` are read with `Get-Prop`.
+   A container without `--tmpfs` gives a FAIL row for 3d and no exception (T3-real). `Privileged` fails closed unless it is a real `false`.
+3. Relative paths (required 3): state, gate and marker paths resolve from PowerShell's location (`Get-ConfigBFullPath`),
+   not .NET's process directory. Test T4 runs with the two locations different.
+4. Low items: `ReadonlyRootfs` must be a real boolean `true` (a string `"true"` fails); 8a's evidence names `Privileged`;
+   6a/7a compare hashes with `-ceq` (an upper-case hash fails) (T5).
+
 ## Open (not implemented, by instruction)
 
 - Budget source and manifest field (6c checks only that the given budget is positive and matches the watchdog record).

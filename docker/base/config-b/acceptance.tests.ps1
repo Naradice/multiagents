@@ -211,6 +211,18 @@ $hostCases = @(
   @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=2g,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
   @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
   @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,size=2g,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777'; '/home/agent' = 'rw,size=64m,size=0,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777'; '/home/agent' = 'rw,size=64m,nr_blocks=100000,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,exec,suid,dev,size=256m,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777,ro'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777,'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=0777'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'rw,size=256m,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.Tmpfs = [pscustomobject]@{ '/tmp' = 'size=256m,mode=1777'; '/home/agent' = 'rw,size=64m,mode=1777' } } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.ReadonlyRootfs = 'true' } },
+  @{ Id = '3d'; Mutate = { param($f) $f.HostConfig.PSObject.Properties.Remove('Tmpfs') } },
+  @{ Id = '8a'; Mutate = { param($f) $f.HostConfig.PSObject.Properties.Remove('Privileged') } },
   @{ Id = '9a'; Mutate = { param($f) $f.Config.User = 'root' } },
   @{ Id = '10a'; Mutate = { param($f) $f.Config.Env += 'ANTHROPIC_API_KEY=x' } },
   @{ Id = '10a'; Mutate = { param($f) $f.Config.Env += 'GOOGLE_APPLICATION_CREDENTIALS=/x.json' } }
@@ -687,6 +699,85 @@ Check "S3: 10b does not flag a benign variable whose value mentions a token word
     $probe = Invoke-ConfigBProbe -Container $name
     Assert-Passes (Get-ConfigBProbeChecks -P $probe.Values) '10b'
   } finally { Remove-TestContainer $name }
+}
+
+# ── Third QA round ──
+
+# T1: the tmpfs option check is an allowlist over every comma-separated token (expected /tmp size 256m).
+Check "T1: 3d tmpfs options: a duplicate, an unknown or an extra option fails; rw + one exact size + mode=1777 (+ nosuid/nodev/noexec) passes" {
+  $bad = @(
+    'rw,size=256m,size=2g,mode=1777', 'rw,size=256m,size=256m,mode=1777', 'rw,size=256m,mode=1777,mode=1777',
+    'rw,size=256m,mode=1777,nr_blocks=100000', 'rw,size=256m,nr_inodes=1000', 'rw,exec,suid,dev,size=256m,mode=1777',
+    'rw,size=256m,mode=1777,ro', 'rw,size=256m,mode=1777,', 'rw,,size=256m', 'rw,size=256m,mode=0777',
+    'size=256m,mode=1777', 'rw,size=256m,mode=1777,foo', 'RW,size=256m', 'rw,size=2g,mode=1777', 'rw,size=256M'
+  )
+  foreach ($o in $bad) { Assert-True (-not (Test-ConfigBTmpfsOption $o '256m')) "accepted: $o" }
+  foreach ($o in @('rw,size=256m,mode=1777', 'rw,size=256m', 'rw,nosuid,nodev,noexec,size=256m,mode=1777')) {
+    Assert-True (Test-ConfigBTmpfsOption $o '256m') "rejected: $o"
+  }
+}
+
+# T2: real containers. Docker passes the options through; the host check must fail them.
+Check "T2-real: a container with size=256m,size=2g on /tmp fails 3d (duplicate size passed through by docker)" {
+  $name = New-TestName "t2"; $ws = Join-Path $WorkDir "ws-t2"; $out = Join-Path $WorkDir "out-t2"
+  try {
+    New-Item -ItemType Directory -Path $ws, $out -Force | Out-Null
+    $a = New-ConfigBRunArgs -Name $name -WorkspaceDir $ws -OutDir $out -Command @("sleep", "600")
+    $a = @($a | ForEach-Object { if ($_ -eq '/tmp:rw,size=256m,mode=1777') { '/tmp:rw,size=256m,size=2g,mode=1777' } else { $_ } })
+    Assert-True ($a -contains '/tmp:rw,size=256m,size=2g,mode=1777') "the tmpfs argument was not replaced"
+    $o = & docker @a 2>&1; Assert-True ($LASTEXITCODE -eq 0) "run: $o"
+    $insp = @(ConvertFrom-Json ((& docker inspect $name) -join "`n"))[0]
+    Assert-Fails (Get-ConfigBHostChecks -Inspect $insp -Workspace $ws -OutDir $out) '3d'
+  } finally { Remove-TestContainer $name }
+}
+
+# T3: a real container with no --tmpfs at all: the host checks return a FAIL row, they do not throw.
+Check "T3-real: a container without any --tmpfs fails 3d and does not throw (HostConfig.Tmpfs is absent)" {
+  $name = New-TestName "t3"; $ws = Join-Path $WorkDir "ws-t3"; $out = Join-Path $WorkDir "out-t3"
+  try {
+    New-Item -ItemType Directory -Path $ws, $out -Force | Out-Null
+    $a = New-ConfigBRunArgs -Name $name -WorkspaceDir $ws -OutDir $out -Command @("sleep", "600")
+    $a2 = @(); $skip = $false
+    foreach ($x in $a) { if ($skip) { $skip = $false; continue }; if ($x -eq '--tmpfs') { $skip = $true; continue }; $a2 += $x }
+    $o = & docker @a2 2>&1; Assert-True ($LASTEXITCODE -eq 0) "run: $o"
+    $insp = @(ConvertFrom-Json ((& docker inspect $name) -join "`n"))[0]
+    Assert-True (-not $insp.HostConfig.PSObject.Properties['Tmpfs']) "docker reported a Tmpfs property; the case is not what it claims"
+    $r = Get-ConfigBHostChecks -Inspect $insp -Workspace $ws -OutDir $out
+    Assert-Fails $r '3d'
+  } finally { Remove-TestContainer $name }
+}
+
+# T4: relative paths resolve from PowerShell's location, not .NET's process directory (they differ after Set-Location).
+Check "T4: relative state, marker and read paths land in the PowerShell location, not the process directory" {
+  $dirA = Join-Path $WorkDir "relA"; $dirB = Join-Path $WorkDir "relB"
+  New-Item -ItemType Directory -Path (Join-Path $dirA "out"), (Join-Path $dirB "out") -Force | Out-Null
+  $oldNet = [Environment]::CurrentDirectory; $oldLoc = (Get-Location).ProviderPath
+  try {
+    [Environment]::CurrentDirectory = $dirA
+    Set-Location -LiteralPath $dirB
+    Write-ConfigBState ".\rel-state.json" @{ i = 5 }
+    Assert-True (Test-Path -LiteralPath (Join-Path $dirB "rel-state.json")) "state not written in the PowerShell location"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $dirA "rel-state.json"))) "state leaked into the process directory"
+    $r = Read-ConfigBState ".\rel-state.json"
+    Assert-True ($r.i -eq 5) "state read back from the wrong place"
+    $m = Write-ConfigBMarker -OutDir ".\out" -Lines @("OUTPUT LIMIT EXCEEDED (t4)")
+    Assert-True $m.written "marker not written: $($m.error)"
+    Assert-True (Test-Path -LiteralPath (Join-Path $dirB "out\OUTPUT_LIMIT_EXCEEDED.txt") -PathType Leaf) "marker not in the PowerShell location"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $dirA "out\OUTPUT_LIMIT_EXCEEDED.txt"))) "marker leaked into the process directory"
+  } finally {
+    Set-Location -LiteralPath $oldLoc
+    [Environment]::CurrentDirectory = $oldNet
+  }
+}
+
+# T5: low-severity items. A string "true" is not a read-only root; 8a's evidence names Privileged; 6a/7a compare hashes case-sensitively.
+Check "T5: 3d/8a evidence and the upper-case hash case (6a/7a need lower-case hex that matches exactly)" {
+  $r = Get-ConfigBHostChecks -Inspect (New-InspectFixture) -Workspace $ws0 -OutDir $out0
+  Assert-True ((Get-CheckById $r '8a').Evidence -match 'Privileged=') "8a evidence does not name Privileged"
+  $s = Copy-Obj $wdGood; $s.script_sha256 = $wdSha.ToUpper()
+  Assert-Fails @(Get-ConfigBWatchdogCheck -State $s -Container 'c1' -ScriptSha256 $wdSha -LibSha256 $libSha -SandboxLibSha256 $sblSha -ProcessAlive $true) '6a'
+  $c = Copy-Obj $owGood; $c.script_sha256 = $owSha.ToUpper()
+  Assert-Fails @(Get-ConfigBOutputCheck -State $c -Container 'c1' -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha) '7a'
 }
 
 # ══════════════ Verdict and gate record ══════════════

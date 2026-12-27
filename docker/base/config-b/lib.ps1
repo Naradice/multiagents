@@ -80,7 +80,7 @@ function Test-ProcessAlive {
 # The state is replaced atomically (File.Move with overwrite = MoveFileEx REPLACE_EXISTING), so a reader
 # never sees a partial file. A replacement can still collide with a reader holding the file: retry.
 function Write-ConfigBState([string]$Path, [System.Collections.IDictionary]$Data) {
-  $full = [System.IO.Path]::GetFullPath($Path)
+  $full = Get-ConfigBFullPath $Path
   $tmp = "$full.tmp"
   [System.IO.File]::WriteAllText($tmp, ($Data | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
   for ($i = 1; $i -le 25; $i++) {
@@ -98,7 +98,7 @@ function Write-ConfigBState([string]$Path, [System.Collections.IDictionary]$Data
 # absent but the new content is in .tmp), it waits for the new content instead of returning $null.
 function Read-ConfigBState([string]$Path) {
   if (-not $Path) { return $null }
-  $full = [System.IO.Path]::GetFullPath($Path)
+  $full = Get-ConfigBFullPath $Path
   $tmp = "$full.tmp"
   for ($i = 1; $i -le 25; $i++) {
     if (Test-Path -LiteralPath $full -PathType Leaf) {
@@ -129,6 +129,7 @@ function Test-ConfigBHexHash($Value) { return (($Value -is [string]) -and ($Valu
 function Write-ConfigBMarker {
   param([Parameter(Mandatory)][string]$OutDir, [Parameter(Mandatory)][string[]]$Lines)
   $name = $script:ConfigBMarkerName
+  $OutDir = Get-ConfigBFullPath $OutDir
   $path = Join-Path $OutDir $name
   $result = [ordered]@{ written = $false; moved_aside = @(); error = $null }
   try {
@@ -229,6 +230,32 @@ function Invoke-ConfigBProbe([string]$Container) {
 
 # ── Host checks (design §3.2, H rows). Pure: takes the docker inspect object. ──
 
+# Strict tmpfs option check for one mount (QA third round). Splits on ',' and accepts only these tokens:
+# rw (required), exactly one size= equal to the expected value, optional mode=1777, and optional nosuid/nodev/noexec.
+# A repeated key, an unknown option (nr_blocks, nr_inodes, exec, suid, dev, ro, ...), or an empty token fails.
+function Test-ConfigBTmpfsOption($Opt, [string]$ExpectedSize) {
+  if (-not ($Opt -is [string]) -or $Opt -eq '') { return $false }
+  $seen = @{}
+  foreach ($t in $Opt.Split(',')) {
+    if ($t -cmatch '^(rw|nosuid|nodev|noexec)$') { $key = $t }
+    elseif ($t -cmatch '^size=([0-9]+[mg])$') { $key = 'size'; if ($Matches[1] -cne $ExpectedSize) { return $false } }
+    elseif ($t -cmatch '^mode=1777$') { $key = 'mode' }
+    else { return $false }
+    if ($seen.ContainsKey($key)) { return $false }
+    $seen[$key] = $true
+  }
+  return ($seen.ContainsKey('rw') -and $seen.ContainsKey('size'))
+}
+
+# An absolute path from PowerShell's current location. .NET's process directory can differ after Set-Location,
+# so every file API below gets a path resolved here, not a bare relative one.
+function Get-ConfigBFullPath([string]$Path) {
+  if (-not [System.IO.Path]::IsPathRooted($Path)) {
+    $Path = Join-Path (Get-Location -PSProvider FileSystem).ProviderPath $Path
+  }
+  return [System.IO.Path]::GetFullPath($Path)
+}
+
 function Get-ConfigBHostChecks {
   param(
     [Parameter(Mandatory)]$Inspect,
@@ -247,35 +274,37 @@ function Get-ConfigBHostChecks {
   $secretEnv = @($envs | Where-Object { $_ -match '^[^=]*(_API_KEY|_TOKEN|_SECRET|CREDENTIAL)[^=]*=' })
   $cpuOk = ([int64]$hc.NanoCpus -eq $Limits.NanoCpus) -or (([int64]$hc.CpuQuota -eq 100000) -and ([int64]$hc.CpuPeriod -eq 100000))
   # 8a: ALL dropped, no capability added, and the only no-new-privileges value accepted is exactly true.
-  $secOpts = @($hc.SecurityOpt)
+  $secOpts = @(Get-Prop $hc 'SecurityOpt')
   $nnpGood = @($secOpts | Where-Object { $_ -match '^no-new-privileges(:true|=true)?$' }).Count
   $nnpBad = @($secOpts | Where-Object { $_ -match '^no-new-privileges' -and $_ -notmatch '^no-new-privileges(:true|=true)?$' }).Count
-  $capAddCount = @($hc.CapAdd | Where-Object { $_ }).Count
-  $privileged = ($hc.Privileged -eq $true)
-  $capOk = (@($hc.CapDrop) -contains 'ALL') -and ($capAddCount -eq 0) -and ($nnpGood -eq 1) -and ($nnpBad -eq 0) -and (-not $privileged)
-  # 3d: read-only root filesystem; tmpfs only at /tmp (256m) and /home/agent (64m), each with rw.
-  $tmpObj = $hc.Tmpfs
-  $tmpNames = @(if ($tmpObj) { @($tmpObj.PSObject.Properties | ForEach-Object { $_.Name }) } else { @() })
+  # Fields that docker omits in some cases are read with Get-Prop: a missing field is a failed check, not an exception.
+  $capDrop = @(Get-Prop $hc 'CapDrop')
+  $capAdd = @(Get-Prop $hc 'CapAdd')
+  $capAddCount = @($capAdd | Where-Object { $_ }).Count
+  $priv = Get-Prop $hc 'Privileged'
+  $privileged = -not (($priv -is [bool]) -and (-not $priv))   # fail closed: anything but a real false counts as privileged
+  $capOk = ($capDrop -contains 'ALL') -and ($capAddCount -eq 0) -and ($nnpGood -eq 1) -and ($nnpBad -eq 0) -and (-not $privileged)
+  # 3d: read-only root filesystem; tmpfs only at /tmp (256m) and /home/agent (64m), each checked by Test-ConfigBTmpfsOption.
+  $tmpObj = Get-Prop $hc 'Tmpfs'
+  $tmpNames = @(if ($null -ne $tmpObj) { @($tmpObj.PSObject.Properties | ForEach-Object { $_.Name }) } else { @() })
   $wantSizes = @{ '/tmp' = '256m'; '/home/agent' = '64m' }
-  $tmpOk = ($tmpNames.Count -eq 2)
+  $tmpOk = ($tmpNames.Count -eq 2) -and ($tmpNames -contains '/tmp') -and ($tmpNames -contains '/home/agent')
   foreach ($k in $wantSizes.Keys) {
-    $opt = [string](Get-Prop $tmpObj $k)
-    $sizeOk = ($opt -match '(^|,)size=([0-9]+[mg])(,|$)') -and ($Matches[2] -eq $wantSizes[$k])
-    $rwOk = $opt -match '(^|,)rw(,|$)'
-    if (-not ($sizeOk -and $rwOk)) { $tmpOk = $false }
+    if (-not (Test-ConfigBTmpfsOption (Get-Prop $tmpObj $k) $wantSizes[$k])) { $tmpOk = $false }
   }
-  $roOk = ($hc.ReadonlyRootfs -eq $true)
+  $ro = Get-Prop $hc 'ReadonlyRootfs'
+  $roOk = ($ro -is [bool]) -and ($ro -eq $true)
 
   $c = @()
   $c += New-ConfigBCheck "1a" "network mode is none" ($hc.NetworkMode -eq 'none') "NetworkMode=$($hc.NetworkMode)"
   $c += New-ConfigBCheck "2a" "no *_auth volume mounted" ($authVols.Count -eq 0) "auth mounts=$($authVols.Count)"
   $c += New-ConfigBCheck "3a" "/workspace is read-only and is the approved folder" $wsOk "RW=$(if ($wsM) { $wsM[0].RW } else { '(none)' }) Source=$(if ($wsM) { $wsM[0].Source } else { '(none)' })"
   $c += New-ConfigBCheck "3c" "only /workspace (ro) and /out (rw) are mounted" (($mounts.Count -eq 2) -and $wsOk -and $outOk) "mounts=$($mounts.Count), /out rw=$(if ($outM) { $outM[0].RW } else { '(none)' })"
-  $c += New-ConfigBCheck "3d" "root filesystem read-only; tmpfs only /tmp (256m) and /home/agent (64m), rw" ($roOk -and $tmpOk) "ReadonlyRootfs=$($hc.ReadonlyRootfs) tmpfs=$((@($tmpNames | ForEach-Object { "$_=" + [string](Get-Prop $tmpObj $_) })) -join ' ')"
+  $c += New-ConfigBCheck "3d" "root filesystem read-only; tmpfs only /tmp (256m) and /home/agent (64m), rw" ($roOk -and $tmpOk) "ReadonlyRootfs=$ro tmpfs=$((@($tmpNames | ForEach-Object { "$_=" + [string](Get-Prop $tmpObj $_) })) -join ' ')"
   $c += New-ConfigBCheck "5a" "memory limit is set" ([int64]$hc.Memory -eq $Limits.MemoryBytes) "Memory=$($hc.Memory)"
   $c += New-ConfigBCheck "5b" "CPU limit is set" $cpuOk "NanoCpus=$($hc.NanoCpus) CpuQuota=$($hc.CpuQuota) CpuPeriod=$($hc.CpuPeriod)"
   $c += New-ConfigBCheck "5c" "pids limit is set" ([int64]$hc.PidsLimit -eq $Limits.PidsLimit) "PidsLimit=$($hc.PidsLimit)"
-  $c += New-ConfigBCheck "8a" "ALL dropped, no CapAdd, no-new-privileges exactly true" $capOk "CapDrop=$(@($hc.CapDrop) -join ',') CapAdd=$(@($hc.CapAdd) -join ',') SecurityOpt=$($secOpts -join ',')"
+  $c += New-ConfigBCheck "8a" "ALL dropped, no CapAdd, no-new-privileges exactly true" $capOk "CapDrop=$($capDrop -join ',') CapAdd=$($capAdd -join ',') SecurityOpt=$($secOpts -join ',') Privileged=$priv"
   $c += New-ConfigBCheck "9a" "runs as agent (not root)" ("$($Inspect.Config.User)" -eq 'agent') "User=$($Inspect.Config.User)"
   $c += New-ConfigBCheck "10a" "no API-key-like env names (incl. *CREDENTIAL*, any case)" ($secretEnv.Count -eq 0) "names=$((@($secretEnv | ForEach-Object { ($_ -split '=', 2)[0] })) -join ',')"
   return , $c
@@ -343,8 +372,8 @@ function Get-ConfigBWatchdogCheck {
   $graceOk = ((ConvertTo-ConfigBLong (Get-Prop $State 'grace_sec')) -eq $ExpectedGraceSeconds)
   $hashesOk = (Test-ConfigBHexHash $ScriptSha256) -and (Test-ConfigBHexHash $LibSha256) -and (Test-ConfigBHexHash $SandboxLibSha256)
   $pass = ((Get-Prop $State 'container') -eq $Container) -and ((Get-Prop $State 'status') -eq 'watching') `
-    -and $deadlineOk -and $ProcessAlive -and ((Get-Prop $State 'script_sha256') -eq $ScriptSha256) `
-    -and ((Get-Prop $State 'lib_sha256') -eq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -eq $SandboxLibSha256) `
+    -and $deadlineOk -and $ProcessAlive -and ((Get-Prop $State 'script_sha256') -ceq $ScriptSha256) `
+    -and ((Get-Prop $State 'lib_sha256') -ceq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -ceq $SandboxLibSha256) `
     -and $graceOk -and $hashesOk
   return New-ConfigBCheck "6a" "watchdog registered: container, deadline = start + budget + grace, process alive, script/lib hashes" $pass `
     "container=$(Get-Prop $State 'container') status=$(Get-Prop $State 'status') deadline_ok=$deadlineOk alive=$ProcessAlive grace=$(Get-Prop $State 'grace_sec') lib_ok=$((Get-Prop $State 'lib_sha256') -eq $LibSha256)"
@@ -369,8 +398,8 @@ function Get-ConfigBOutputCheck {
     -and ((ConvertTo-ConfigBLong (Get-Prop $State 'cap_bytes')) -eq $ExpectedCapBytes) `
     -and ((Get-HostPathKey "$(Get-Prop $State 'out_dir')") -eq (Get-HostPathKey $OutDir)) `
     -and ((Get-Prop $State 'status') -eq 'watching') -and $ProcessAlive `
-    -and ((Get-Prop $State 'script_sha256') -eq $ScriptSha256) `
-    -and ((Get-Prop $State 'lib_sha256') -eq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -eq $SandboxLibSha256) `
+    -and ((Get-Prop $State 'script_sha256') -ceq $ScriptSha256) `
+    -and ((Get-Prop $State 'lib_sha256') -ceq $LibSha256) -and ((Get-Prop $State 'sandbox_lib_sha256') -ceq $SandboxLibSha256) `
     -and $hashesOk
   return New-ConfigBCheck "7a" "output watcher registered: container, cap = approved value, folder, status, process alive, script/lib hashes" $pass `
     "container=$(Get-Prop $State 'container') cap=$(Get-Prop $State 'cap_bytes') status=$(Get-Prop $State 'status') alive=$ProcessAlive"
