@@ -19,9 +19,15 @@ if (-not (Test-Path (Join-Path $root "node_modules"))) {
 
 $bunOut = & bun test 2>&1 | ForEach-Object { "$_" }
 $bunCode = $LASTEXITCODE
-$pass = [int]([regex]::Match(($bunOut -join "`n"), '(?m)^\s*(\d+) pass').Groups[1].Value)
-$fail = [int]([regex]::Match(($bunOut -join "`n"), '(?m)^\s*(\d+) fail').Groups[1].Value)
-$skip = [int]([regex]::Match(($bunOut -join "`n"), '(?m)^\s*(\d+) skip').Groups[1].Value)
+# Counts must be parsed, not defaulted: an unreadable summary is a failure, never a pass.
+$bunText = $bunOut -join "`n"
+$passM = [regex]::Match($bunText, '(?m)^\s*(\d+) pass\s*$')
+$failM = [regex]::Match($bunText, '(?m)^\s*(\d+) fail\s*$')
+$skipM = [regex]::Match($bunText, '(?m)^\s*(\d+) skip\s*$')
+$countsParsed = $passM.Success -and $failM.Success
+$pass = if ($passM.Success) { [int]$passM.Groups[1].Value } else { $null }
+$fail = if ($failM.Success) { [int]$failM.Groups[1].Value } else { $null }
+$skip = if ($skipM.Success) { [int]$skipM.Groups[1].Value } else { 0 }
 $bunOut | Select-Object -Last 8 | ForEach-Object { Write-Host $_ }
 
 $tscOut = & bunx tsc --noEmit 2>&1 | ForEach-Object { "$_" }
@@ -31,7 +37,9 @@ $tscOut | Select-Object -Last 8 | ForEach-Object { Write-Host $_ }
 Pop-Location
 
 $tscVerdict = if ($tscCode -eq 0) { "ok" } else { "FAILED" }
-$ok = ($bunCode -eq 0) -and ($tscCode -eq 0)
+$bunShown = if ($countsParsed) { "pass=$pass fail=$fail skip=$skip" } else { "counts UNPARSED (pass/fail line missing)" }
+# OK needs: bun exit 0, parsed pass and fail counts, at least one passing test, and tsc exit 0.
+$ok = ($bunCode -eq 0) -and $countsParsed -and ($pass -gt 0) -and ($fail -eq 0) -and ($tscCode -eq 0)
 Write-Host ""
-Write-Host "SUMMARY multiagents HEAD=$sha($dirty) bun-test: pass=$pass fail=$fail skip=$skip exit=$bunCode | tsc --noEmit: errors=$tscErrors exit=$tscCode ($tscVerdict) => $(if ($ok) { 'OK' } else { 'FAILED' })"
+Write-Host "SUMMARY multiagents HEAD=$sha($dirty) bun-test: $bunShown exit=$bunCode | tsc --noEmit: errors=$tscErrors exit=$tscCode ($tscVerdict) => $(if ($ok) { 'OK' } else { 'FAILED' })"
 if ($ok) { exit 0 } else { exit 1 }
