@@ -173,14 +173,21 @@ function Get-ConfigBContainerState([string]$Name) {
   return ConvertTo-ConfigBContainerState -ExitCode $LASTEXITCODE -Text ((@($out) | ForEach-Object { "$_" }) -join "`n")
 }
 
-# Stops and then removes one config B container. Returns the docker stop exit code.
-# No -f on rm: a container that is still running must not be removed silently.
+# Stops and then removes one config B container. Returns the docker stop exit code; the rm exit code is kept in
+# $script:ConfigBLastRmExitCode. No -f on rm: a container that is still running must not be removed silently.
+# A failure of either is not a decision: the watchdog and the output watcher ask Test-ConfigBGone (below) and keep
+# retrying until the container is confirmed missing.
 function Stop-ConfigBContainer([string]$Name) {
   & docker stop -t $script:ConfigBStopTimeoutSeconds $Name *> $null
   $code = $LASTEXITCODE
   & docker rm $Name *> $null
+  $script:ConfigBLastRmExitCode = $LASTEXITCODE
   return $code
 }
+
+# Only "missing" confirms that a container is gone. "false" (stopped but not removed, e.g. rm failed) and
+# "true" or "error" (still running, or docker unreachable) are not confirmation: the caller keeps retrying.
+function Test-ConfigBGone([string]$State) { return ($State -ceq "missing") }
 
 # The launch arguments of a config B container: no network, no auth volumes, read-only root filesystem
 # (QA item: a writable layer could fill the disk outside the /out cap), read-only workspace, rw /out,

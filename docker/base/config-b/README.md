@@ -8,9 +8,9 @@ runner is unchanged, no job uses config B, and there is no PR or merge yet.
 | file | what |
 |---|---|
 | `lib.ps1` | shared helpers: limits, deadline, `docker run` args for config B, host checks (1a, 2a, 3a, 3c, 5a-5c, 8a, 9a, 10a), probe checks (1b-1d, 2b, 2c, 3b, 4a, 5d, 8b, 9b, 10b), state checks (6a, 6c, 7a), process identity, the first-use gate, the 4b TODO stub |
-| `watchdog.ps1` | §1: stops the container at `StartedAt + BudgetSeconds + GraceSeconds` (`docker stop -t 3`, `docker rm`); exit 124 on timeout; exit 0 only when the container is confirmed gone or exited |
-| `output-watch.ps1` | §2: 2 s poll of the `/out` folder; the size is read before the container state, and once more after it is gone; stops at `-CapBytes`, writes `OUTPUT_LIMIT_EXCEEDED.txt`; exit 3 |
-| `probe.sh` | §3.2 in-container denial probe, run through `docker exec -i ... sh -c 'tr -d ''\015'' | sh -s'` |
+| `watchdog.ps1` | §1: stops the container at `StartedAt + BudgetSeconds + GraceSeconds` (`docker stop -t 3`, `docker rm`); keeps stopping until the container is confirmed missing (a failed stop or rm is retried, status `stop_unconfirmed`); exit 124 only when confirmed gone; exit 0 when the container exited on its own. A failed state write after the start is logged and does not end the watch; the first state write must succeed before the watch starts |
+| `output-watch.ps1` | §2: 2 s poll of the `/out` folder; the size is read before the container state, and once more after it is gone; over `-CapBytes` it stops the container and retries until it is confirmed missing; then writes `OUTPUT_LIMIT_EXCEEDED.txt` and exits 3 |
+| `probe.sh` | §3.2 in-container denial probe, run through `docker exec -i ... sh -c 'tr -d ''\015'' | sh -s'`; a search or listing that fails prints `ERR`, never `0` (rows 2b, 2c, 4a then fail) |
 | `self-check.ps1` | §3.1–3.2: host checks from the container configuration, the probe (with its own exec check, `C`), and the 6a/6c/7a state checks; exit 0 only if every expected check is present and passes |
 | `acceptance.tests.ps1` | §3.3 acceptance: 6b, 7b on real containers, self-check on real containers, mutation checks, the gate, and the QA regressions |
 
@@ -26,6 +26,9 @@ mutants are caught. The gate file location is not decided.
 
 - Watchdog stop (§1): case 6b; mutant `6b-control` (stop line replaced) must fail.
 - Output stop (§2): case 7b; mutant `7b-control` must fail.
+- Stop and rm failures (QA R1): `R1-real` (watchdog) and `R1-output-real` run the real control under a docker shim that fails stop/rm for a while. The watch must keep going, and end only once the container is confirmed missing.
+- State write errors (QA R2): `R2-real` and `R2-deadline` make the state path unwritable after the start. The watch must still stop the container and exit 124.
+- Search failures (QA R3): `R3-real` makes folders unreadable inside a real container. Rows 2b and 2c must fail, not pass on a count of 0.
 - Host and probe rows: each row has a negative fixture; a wrong value must fail that row.
 - Gate (§3.4): refuses without a record; refuses a string `"false"`; refuses a missing script or a malformed hash;
   refuses when `watchdog.ps1`, `output-watch.ps1`, `lib.ps1` or `sandbox-lib.ps1` differs from the recorded hash.

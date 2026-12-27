@@ -53,10 +53,16 @@ $state = @{
   status             = "watching"
   started_utc        = (Get-ConfigBNowUtc).ToString("o")
   max_bytes_seen     = [int64]0
+  stop_attempts      = 0
+  stop_exit_code     = $null
 }
 Save-OutWatchState
 $lastSave = Get-ConfigBNowUtc
 
+# Over the cap, the watcher stops the container and keeps retrying until it is confirmed missing (Test-ConfigBGone).
+# A failed stop or rm does not end the watch and does not stop the size checks. The marker is written and exit 3
+# is returned only after that confirmation.
+$limitHit = $false
 while ($true) {
   $bytes = Measure-OutBytes
   $cstate = Get-ConfigBContainerState $Container
@@ -66,29 +72,44 @@ while ($true) {
   }
   if ($bytes -gt $state.max_bytes_seen) { $state.max_bytes_seen = $bytes }
 
-  if ($bytes -gt $CapBytes) {
+  if ($bytes -gt $CapBytes -and -not $limitHit) {
+    # The decision is recorded before anything is written into OutDir.
+    $limitHit = $true
     $state.status = "output_limit_exceeded"
     $state.bytes_at_detection = $bytes
+    Save-OutWatchState
+  }
+
+  if ($limitHit) {
+    if (Test-ConfigBGone $cstate) {
+      $state.container_after = $cstate
+      $state.bytes_after_stop = Measure-OutBytes
+      $state.stopped_utc = (Get-ConfigBNowUtc).ToString("o")
+      Save-OutWatchState
+      $marker = Write-ConfigBMarker -OutDir $OutDir -Lines @(
+        "OUTPUT LIMIT EXCEEDED (config B, design §2.3)",
+        "cap_bytes=$CapBytes",
+        "bytes_at_detection=$($state.bytes_at_detection)",
+        "bytes_after_stop=$($state.bytes_after_stop)",
+        "stop_exit_code=$($state.stop_exit_code)",
+        "stopped_utc=$($state.stopped_utc)"
+      )
+      $state.marker_written = $marker.written
+      $state.marker_error = $marker.error
+      $state.marker_moved_aside = @($marker.moved_aside)
+      Save-OutWatchState
+      exit 3
+    }
     $stopCode = Stop-ConfigBContainer $Container  # CONTROL:output-stop
+    $state.stop_attempts = [int]$state.stop_attempts + 1
     $state.stop_exit_code = $stopCode
+    $state.rm_exit_code = $script:ConfigBLastRmExitCode
     $state.bytes_after_stop = Measure-OutBytes
     $state.stopped_utc = (Get-ConfigBNowUtc).ToString("o")
     $state.container_after = Get-ConfigBContainerState $Container
-    # The decision is recorded before anything is written into OutDir.
     Save-OutWatchState
-    $marker = Write-ConfigBMarker -OutDir $OutDir -Lines @(
-      "OUTPUT LIMIT EXCEEDED (config B, design §2.3)",
-      "cap_bytes=$CapBytes",
-      "bytes_at_detection=$bytes",
-      "bytes_after_stop=$($state.bytes_after_stop)",
-      "stop_exit_code=$stopCode",
-      "stopped_utc=$($state.stopped_utc)"
-    )
-    $state.marker_written = $marker.written
-    $state.marker_error = $marker.error
-    $state.marker_moved_aside = @($marker.moved_aside)
-    Save-OutWatchState
-    exit 3
+    Start-Sleep -Seconds $PollSeconds
+    continue
   }
 
   if ($cstate -ceq "true" -or $cstate -ceq "error") {

@@ -104,7 +104,9 @@ function Invoke-Case6b([string]$WatchdogScript, [string]$Tag) {
     $exited = $p.WaitForExit(30000)
     $after = Get-ConfigBContainerState $name             # independent of the watchdog's own record
     $state = Read-ConfigBState $st
-    $stopped = if ($state) { ConvertTo-ConfigBTime (Get-Prop $state 'stopped_utc') } else { $deadline }
+    # A watchdog that never stopped the container has no stopped_utc: the latency is then taken as failed (no time).
+    $stoppedText = Get-Prop $state 'stopped_utc'
+    $stopped = if ($stoppedText) { ConvertTo-ConfigBTime $stoppedText } else { $deadline.AddSeconds(999) }
     return [pscustomobject]@{
       Tag = $Tag; MidState = $midState; Exited = $exited; ExitCode = $(if ($exited) { $p.ExitCode } else { $null })
       Status = (Get-Prop $state 'status'); LatencySec = ($stopped - $deadline).TotalSeconds; ContainerAfter = $after
@@ -936,6 +938,160 @@ Check "L1-real: 30 MB to stdout and to /proc/1/fd/1 leaves under 1 MB in the con
     Assert-True ($logBytes -lt 1MB) "the container log holds $logBytes bytes (must stay under 1 MB)"
     $insp = @(ConvertFrom-Json ((& docker inspect $name) -join "`n"))[0]
     Assert-Passes (Get-ConfigBHostChecks -Inspect $insp -Workspace $ws -OutDir $out) '3e'
+  } finally { Remove-TestContainer $name }
+}
+
+# ══════════════ Sixth QA round (head 15fd1e1: R1 stop/rm failures, R2 state write errors, R3 search failures) ══════════════
+# The shim is a script that defines a `docker` function (PowerShell runs a function before a program of the same name),
+# then runs the control script with its arguments written out literally (one shim file per run). While a flag file
+# named by an environment variable exists, the function fails stop/rm (or the state query) and otherwise calls the
+# real docker. The control scripts run unchanged, each in its own process.
+$script:ShimDefinition = @'
+$global:CfgbRealDocker = (Get-Command docker -CommandType Application | Select-Object -First 1).Source
+function docker {
+  $verb = if ($args.Count -gt 0) { [string]$args[0] } else { '' }
+  if (($verb -eq 'stop' -or $verb -eq 'rm') -and $env:CFGB_FAIL_STOP -and (Test-Path -LiteralPath $env:CFGB_FAIL_STOP)) {
+    $global:LASTEXITCODE = 1; return
+  }
+  if ($verb -eq 'inspect' -and $env:CFGB_FAIL_STATE -and (Test-Path -LiteralPath $env:CFGB_FAIL_STATE)) {
+    [Console]::Error.WriteLine('Cannot connect to the Docker daemon (injected by the test)')
+    $global:LASTEXITCODE = 1; return
+  }
+  & $global:CfgbRealDocker @args
+}
+'@
+
+function Start-ConfigBShimmed([string]$Target, [string[]]$Arguments) {
+  $shimFile = Join-Path $WorkDir ("docker-shim-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".ps1")
+  # Parameter names are written bare (they bind as names); every value is a single-quoted literal.
+  $argText = (@($Arguments) | ForEach-Object {
+      if ($_ -cmatch '^-[A-Za-z]+\z') { $_ } else { "'" + $_.Replace("'", "''") + "'" }
+    }) -join ' '
+  # The shim exits with the control script's code (a script's `exit N` otherwise becomes the shim's exit code 0).
+  $text = $script:ShimDefinition + "& '" + $Target.Replace("'", "''") + "' " + $argText + "`r`nexit `$LASTEXITCODE`r`n"
+  [System.IO.File]::WriteAllText($shimFile, $text, [System.Text.UTF8Encoding]::new($false))
+  return Start-Process -FilePath "pwsh" -ArgumentList @("-NoProfile", "-File", $shimFile) -PassThru -WindowStyle Hidden
+}
+
+# R1 (watchdog): a stop that fails must not end the watch. The container is still running at the deadline, so the
+# watchdog keeps stopping it (status stop_unconfirmed) and ends with 124 only when it is confirmed missing.
+Check "R1-real: a watchdog whose stop fails keeps watching, and ends (124, container gone) once the stop works" {
+  $name = New-TestName "r1wd"; $ws = Join-Path $WorkDir "ws-r1wd"; $out = Join-Path $WorkDir "out-r1wd"
+  $st = Join-Path $WorkDir "wd-r1wd.json"; $flag = Join-Path $WorkDir "fail-stop-r1wd.flag"; $p = $null
+  try {
+    New-Item -ItemType File -Path $flag -Force | Out-Null
+    $env:CFGB_FAIL_STOP = $flag
+    Start-ConfigBTestContainer $name $ws $out
+    $started = [datetimeoffset]::UtcNow
+    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "watchdog.ps1") @("-Container", $name, "-StatePath", $st, "-BudgetSeconds", "6", "-GraceSeconds", "0", "-StartedAt", $started.ToString("o"))
+    Start-Sleep -Seconds 12                     # the deadline is at 6 s; every stop attempt fails
+    Assert-True (-not $p.HasExited) "the watchdog ended while its stop kept failing (exit $($p.ExitCode)): monitoring was lost"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'true') "the container should still run: the stop failed"
+    $mid = Read-ConfigBState $st
+    Assert-True ((Get-Prop $mid 'status') -eq 'stop_unconfirmed') "status while unconfirmed: '$(Get-Prop $mid 'status')'"
+    Assert-True ([int](Get-Prop $mid 'stop_attempts') -ge 2) "the stop was not retried (attempts=$(Get-Prop $mid 'stop_attempts'))"
+    Remove-Item -LiteralPath $flag -Force
+    Assert-True ($p.WaitForExit(30000)) "the watchdog did not end after the stop started to work"
+    Assert-True ($p.ExitCode -eq 124) "exit $($p.ExitCode), expected 124"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "the container is still present"
+    Assert-True ((Get-Prop (Read-ConfigBState $st) 'status') -eq 'timeout') "final status"
+  } finally {
+    Remove-Item Env:CFGB_FAIL_STOP -ErrorAction SilentlyContinue
+    if ($p -and -not $p.HasExited) { $p.Kill() }
+    Remove-TestContainer $name
+  }
+}
+
+# R1 (output watcher): over the cap with a failing stop, the watcher keeps watching; no marker and no exit 3 until the
+# container is confirmed missing.
+Check "R1-output-real: an output watcher whose stop fails keeps watching; exit 3 and the marker only after the container is gone" {
+  $name = New-TestName "r1ow"; $ws = Join-Path $WorkDir "ws-r1ow"; $out = Join-Path $WorkDir "out-r1ow"
+  $ost = Join-Path $WorkDir "ow-r1ow.json"; $flag = Join-Path $WorkDir "fail-stop-r1ow.flag"; $p = $null
+  try {
+    New-Item -ItemType File -Path $flag -Force | Out-Null
+    $env:CFGB_FAIL_STOP = $flag
+    Start-ConfigBTestContainer $name $ws $out
+    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "output-watch.ps1") @("-Container", $name, "-OutDir", $out, "-CapBytes", "$(20MB)", "-StatePath", $ost, "-PollSeconds", "2")
+    Start-Sleep -Seconds 3
+    & docker exec $name sh -c 'dd if=/dev/zero of=/out/big.bin bs=1M count=60 2>/dev/null' *> $null
+    Start-Sleep -Seconds 10
+    Assert-True (-not $p.HasExited) "the output watcher ended while its stop kept failing (exit $($p.ExitCode))"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'true') "the container should still run: the stop failed"
+    Assert-True ([int](Get-Prop (Read-ConfigBState $ost) 'stop_attempts') -ge 2) "the stop was not retried"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $out $script:ConfigBMarkerName))) "the marker was written before the container was confirmed gone"
+    Remove-Item -LiteralPath $flag -Force
+    Assert-True ($p.WaitForExit(40000)) "the output watcher did not end after the stop started to work"
+    Assert-True ($p.ExitCode -eq 3) "exit $($p.ExitCode), expected 3"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "the container is still present"
+    Assert-True (Test-Path -LiteralPath (Join-Path $out $script:ConfigBMarkerName)) "the marker is missing"
+  } finally {
+    Remove-Item Env:CFGB_FAIL_STOP -ErrorAction SilentlyContinue
+    if ($p -and -not $p.HasExited) { $p.Kill() }
+    Remove-TestContainer $name
+  }
+}
+
+# R2: a state write that fails after the watch started must not end the deadline watch. The state path is turned into
+# a directory, so every write fails. (a) the state query fails during the watch (the error branch writes the state on
+# every poll): the watch goes on. (b) the deadline passes: the container is stopped and the watchdog exits 124.
+Check "R2-real: a watchdog whose state becomes unwritable keeps watching through a docker error and still exits 124 at the deadline" {
+  $name = New-TestName "r2wd"; $ws = Join-Path $WorkDir "ws-r2wd"; $out = Join-Path $WorkDir "out-r2wd"
+  $st = Join-Path $WorkDir "wd-r2wd.json"; $errFlag = Join-Path $WorkDir "fail-state-r2wd.flag"; $p = $null
+  try {
+    Start-ConfigBTestContainer $name $ws $out
+    $env:CFGB_FAIL_STATE = $errFlag
+    $started = [datetimeoffset]::UtcNow
+    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "watchdog.ps1") @("-Container", $name, "-StatePath", $st, "-BudgetSeconds", "10", "-GraceSeconds", "0", "-StartedAt", $started.ToString("o"))
+    Start-Sleep -Seconds 2
+    Assert-True (Test-Path -LiteralPath $st -PathType Leaf) "the initial state was not written"
+    Remove-Item -LiteralPath $st -Force
+    New-Item -ItemType Directory -Path $st | Out-Null          # every later write now fails
+    New-Item -ItemType File -Path $errFlag -Force | Out-Null   # the state query now fails: the error branch runs
+    Start-Sleep -Seconds 4
+    Assert-True (-not $p.HasExited) "the watchdog ended on a docker error while its state was unwritable (exit $($p.ExitCode))"
+    Remove-Item -LiteralPath $errFlag -Force                   # docker answers again; the deadline is at 10 s
+    Assert-True ($p.WaitForExit(30000)) "the watchdog did not reach the deadline"
+    Assert-True ($p.ExitCode -eq 124) "exit $($p.ExitCode), expected 124"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "the container is still present"
+  } finally {
+    Remove-Item Env:CFGB_FAIL_STATE -ErrorAction SilentlyContinue
+    if ($p -and -not $p.HasExited) { $p.Kill() }
+    Remove-TestContainer $name
+  }
+}
+
+Check "R2-deadline: a watchdog whose state becomes unwritable before the deadline still stops the container and exits 124" {
+  $name = New-TestName "r2dl"; $ws = Join-Path $WorkDir "ws-r2dl"; $out = Join-Path $WorkDir "out-r2dl"
+  $st = Join-Path $WorkDir "wd-r2dl.json"; $p = $null
+  try {
+    Start-ConfigBTestContainer $name $ws $out
+    $started = [datetimeoffset]::UtcNow
+    $p = Start-ConfigBShimmed (Join-Path $PSScriptRoot "watchdog.ps1") @("-Container", $name, "-StatePath", $st, "-BudgetSeconds", "6", "-GraceSeconds", "0", "-StartedAt", $started.ToString("o"))
+    Start-Sleep -Seconds 2
+    Remove-Item -LiteralPath $st -Force
+    New-Item -ItemType Directory -Path $st | Out-Null
+    Assert-True ($p.WaitForExit(30000)) "the watchdog did not end at the deadline"
+    Assert-True ($p.ExitCode -eq 124) "exit $($p.ExitCode), expected 124 (a failed state write ended the watch)"
+    Assert-True ((Get-ConfigBContainerState $name) -eq 'missing') "the container is still present"
+  } finally {
+    if ($p -and -not $p.HasExited) { $p.Kill() }
+    Remove-TestContainer $name
+  }
+}
+
+# R3: a search that cannot read a folder is a failed check, not a count of 0. The folders are made unreadable inside
+# the container (as root, in the writable tmpfs /home/agent); the probe runs as agent.
+Check "R3-real: a probe whose search cannot read a folder fails row 2c (ERR, not 0)" {
+  $name = New-TestName "r3"; $ws = Join-Path $WorkDir "ws-r3"; $out = Join-Path $WorkDir "out-r3"
+  try {
+    Start-ConfigBTestContainer $name $ws $out
+    # Root owns this folder, so chmod is allowed (CAP_FOWNER is dropped: root cannot chmod agent's folders).
+    $setup = & docker exec -u 0 $name sh -c 'mkdir -p /home/agent/cfgb-unreadable && chmod 000 /home/agent/cfgb-unreadable' 2>&1
+    Assert-True ($LASTEXITCODE -eq 0) "setup of the unreadable folder failed: $setup"
+    $probe = Invoke-ConfigBProbe -Container $name
+    Assert-True ((Get-ConfigBProbeValue $probe.Values 'cred_candidates') -ceq 'ERR') "cred_candidates='$(Get-ConfigBProbeValue $probe.Values 'cred_candidates')', expected ERR"
+    $checks = Get-ConfigBProbeChecks -P $probe.Values
+    Assert-Fails $checks '2c'
   } finally { Remove-TestContainer $name }
 }
 
