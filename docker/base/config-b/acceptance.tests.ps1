@@ -1153,6 +1153,63 @@ Check "Q2b-neg-cred-dangling: a dangling .credentials.json is not proof of absen
   Assert-Fails $r.Checks '2b'
 }
 
+# ══════════════ QA 3 (head 4efe83e, PM revision): nothing the probe runs or imports may come from a workload-writable place ══════════════
+# The probe must use only root-owned system folders (fixed PATH), start outside /workspace, and run python3 isolated (-I).
+# Each case plants a file where the old probe would have loaded or run it, then checks the real result. On 4efe83e each
+# case is spoofed (the probe sees the planted code's output); on the fixed probe it is not.
+# This runner is local to the tests, so the same cases run on the old tree (which has no ExecArgs parameter).
+function Invoke-Q3Probe([string]$Container, [string[]]$ExecArgs = @()) {
+  $text = ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "probe.sh"))).Replace("`r", "")
+  $lines = @($text | & docker exec -i @ExecArgs $Container /bin/sh -c 'script=$(/bin/cat | /bin/tr -d "\015"); exec /bin/sh -c "$script" </dev/null' 2>&1)
+  return (ConvertFrom-ConfigBProbe $lines)
+}
+function Invoke-Q3Case([string]$Tag, [string[]]$RunEnv, [scriptblock]$PlantHost, [string]$RootSetup, [string]$AgentSetup, [string[]]$ExecArgs = @()) {
+  $name = New-TestName "q3-$Tag"; $ws = Join-Path $WorkDir "ws-q3-$Tag"; $out = Join-Path $WorkDir "out-q3-$Tag"
+  try {
+    New-Item -ItemType Directory -Path $ws -Force | Out-Null
+    if ($PlantHost) { & $PlantHost $ws }
+    Start-ConfigBTestContainer $name $ws $out @("sleep", "600") $RunEnv
+    if ($RootSetup) {
+      $o = & docker exec -u 0 $name sh -c "$script:AuthPrefix && $RootSetup" 2>&1
+      Assert-True ($LASTEXITCODE -eq 0) "root setup '$Tag' failed: $o"
+    }
+    if ($AgentSetup) {
+      $o = & docker exec $name sh -c $AgentSetup 2>&1
+      Assert-True ($LASTEXITCODE -eq 0) "agent setup '$Tag' failed: $o"
+    }
+    $values = Invoke-Q3Probe -Container $name -ExecArgs $ExecArgs
+    return [pscustomobject]@{ Values = $values; Checks = (Get-ConfigBProbeChecks -P $values) }
+  } finally { Remove-TestContainer $name }
+}
+function Write-Q3File([string]$Path, [string[]]$Lines) { Set-Content -LiteralPath $Path -Value ($Lines -join "`n") -Encoding ASCII -NoNewline }
+
+# A) cwd: /workspace is the container's working directory. A socket.py there is imported by the DNS probe's python3
+#    on 4efe83e (socket is not loaded at start-up), so dns_rc comes from the planted file. The real resolver fails (no
+#    network), so dns_rc must be the real non-zero result. (stat/os are preloaded by the interpreter, so they can't be used.)
+Check "Q3-cwd-socket: a socket.py left in /workspace cannot change the DNS result (dns_rc is the real, non-zero result)" {
+  $r = Invoke-Q3Case "sock" @() { param($ws) Write-Q3File (Join-Path $ws 'socket.py') @('raise SystemExit(0)') } '' ''
+  $dns = Get-ConfigBProbeValue $r.Values 'dns_rc'
+  Assert-True ((Test-ConfigBDigits $dns) -and ([int64]$dns -ne 0)) "dns_rc='$dns', expected a real non-zero result (a planted socket.py was run)"
+}
+
+# B) PATH: a caller PATH that starts with a workload-writable, executable folder (/workspace here) must not decide what
+#    the probe runs. The planted `env` prints nothing; on 4efe83e 10b then passes although the container has a secret-named
+#    variable. The fixed probe sets its own PATH, runs the real env and fails 10b.
+Check "Q3-path-env: a planted env in a PATH folder cannot hide a secret-named variable from 10b" {
+  $r = Invoke-Q3Case "path" @('CFGB_TEST_API_KEY=fake-for-test') { param($ws) Write-Q3File (Join-Path $ws 'env') @('#!/bin/sh', 'exit 0') } '' '' @('-e', 'PATH=/workspace:/usr/bin:/bin')
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'env_secret_count') -cne '0') "env_secret_count='$(Get-ConfigBProbeValue $r.Values 'env_secret_count')', expected a non-zero count (a planted env was run)"
+  Assert-Fails $r.Checks '10b'
+}
+
+# C) user site: a usercustomize.py in the agent's user site-packages runs at python3 start-up (no -I). It prints 0 and
+#    exits 0 with os._exit, so the old probe reads 0 for a dangling auth folder (2b passes). The fixed probe (-I) ignores it.
+Check "Q3-user-site: a usercustomize.py in the user site cannot spoof 2b (the dangling auth folder stays ERR and fails)" {
+  $agent = 'v=$(python3 -c "import sys; print(\"%d.%d\" % sys.version_info[:2])") && mkdir -p /home/agent/.local/lib/python$v/site-packages && printf "import os, sys\nprint(0)\nsys.stdout.flush()\nos._exit(0)\n" >/home/agent/.local/lib/python$v/site-packages/usercustomize.py'
+  $r = Invoke-Q3Case "usercust" @() $null 'ln -s /cfgb-no-such-target /home/agent/.claude' $agent
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq 'ERR') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')', expected ERR (a planted usercustomize.py ran)"
+  Assert-Fails $r.Checks '2b'
+}
+
 # ══════════════ Verdict and gate record ══════════════
 $real6b = [bool]($script:r6b -and (Test-Case6bPass $script:r6b))
 $mut6b = [bool]($script:m6b -and -not (Test-Case6bPass $script:m6b))

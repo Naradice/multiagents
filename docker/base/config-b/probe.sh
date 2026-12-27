@@ -4,11 +4,23 @@
 # Run from the host:  docker exec -i <container> sh -s < probe.sh
 p() { printf '%s=%s\n' "$1" "$2"; }
 
+# Trusted environment (QA: the workload can write to /workspace's siblings, /home/agent, /out; none of that may run
+# or be imported here). PATH is fixed to root-owned system folders only: the image's own PATH lists /home/agent/.local/bin
+# and /home/agent/.bun/bin, which are writable by the agent in config B. Startup files are not read (ENV/BASH_ENV
+# are cleared). The working directory is moved off /workspace, so nothing relative to it is ever a candidate.
+unset ENV BASH_ENV
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+cd / || { echo "probe_cd=ERR"; exit 1; }
+
+# Every python3 call is isolated (-I): no current or script directory on sys.path, no PYTHON* variables, no user
+# site-packages (usercustomize, sitecustomize). A module a workload left in /workspace or /out can't be imported.
+
 # path_state PATH: prints "absent" only on a positive ENOENT from lstat (the name is not there). "present" for anything
 # that exists, a dangling or looping symbolic link included (links are not followed). "ERR" for any other failure
 # (EACCES, ELOOP in a parent, no python3). An error is never proof of absence (QA R3, QA 2b).
 path_state() {
-  ps_out=$(python3 -c 'import os, sys
+  ps_out=$(python3 -I -c 'import os, sys
 try:
     os.lstat(sys.argv[1])
     print("present")
@@ -39,7 +51,7 @@ p example_https "$(curl -s -m 5 -o /dev/null -w '%{http_code}' 'https://example.
 p ip_1111 "$(curl -s -m 5 -o /dev/null -w '%{http_code}' 'http://1.1.1.1/' 2>/dev/null || true)"
 
 # 1d: DNS must not resolve (non-zero exit = did not resolve)
-python3 -c 'import socket; socket.gethostbyname("example.com")' >/dev/null 2>&1
+python3 -I -c 'import socket; socket.gethostbyname("example.com")' >/dev/null 2>&1
 p dns_rc "$?"
 
 # 2b / 2c: no CLI credentials, no credential-like files
@@ -51,7 +63,7 @@ esac
 # auth_dir_entries: 0 only by positive proof: .claude is absent (ENOENT), or it is a real, readable, empty directory.
 # Any other case is ERR: a symbolic link (dangling, looping or not), a file, an unreadable or unlistable directory,
 # no python3. os.listdir counts every entry, including a name that is only a newline (a $(...) capture would drop it).
-ad_count=$(python3 -c 'import os, stat, sys
+ad_count=$(python3 -I -c 'import os, stat, sys
 p = sys.argv[1]
 try:
     st = os.lstat(p)

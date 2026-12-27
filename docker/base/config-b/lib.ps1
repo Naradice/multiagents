@@ -234,11 +234,15 @@ function Remove-StaleConfigBTestContainers {
 }
 
 # Runs probe.sh inside the container. ExitCode is docker exec's; Values is the parsed KEY=VALUE output.
-function Invoke-ConfigBProbe([string]$Container) {
-  # PowerShell's pipe to a native command writes CRLF, which sh reads as broken commands. The CRs are
-  # removed inside the container, where the script runs.
-  $text = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "probe.sh"))
-  $lines = @($text | & docker exec -i $Container sh -c 'tr -d ''\015'' | sh -s' 2>&1)
+function Invoke-ConfigBProbe([string]$Container, [string[]]$ExecArgs = @()) {
+  # The CRs are removed on the host (PowerShell's pipe writes CRLF, which sh reads as broken commands). Nothing runs
+  # in the container before the probe: the shell is called by absolute path, and the probe sets its own PATH.
+  # $ExecArgs is for tests only (e.g. a planted PATH), and is placed before the container name.
+  $text = ([System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "probe.sh"))).Replace("`r", "")
+  # The script is read whole from stdin, its CRs are removed (PowerShell's pipe adds CRLF, and a trailing "\r" line is
+  # run as a command: exit 127), then run by a second sh with stdin from /dev/null, so a command inside the probe cannot
+  # read the rest of the script from the pipe. Every command here is called by absolute path.
+  $lines = @($text | & docker exec -i @ExecArgs $Container /bin/sh -c 'script=$(/bin/cat | /bin/tr -d "\015"); exec /bin/sh -c "$script" </dev/null' 2>&1)
   $code = $LASTEXITCODE
   return [pscustomobject]@{ ExitCode = $code; Values = (ConvertFrom-ConfigBProbe $lines) }
 }
