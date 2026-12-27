@@ -4,8 +4,8 @@
 .DESCRIPTION
   Host checks come from the container's configuration (H rows); container checks from probe.sh via docker exec
   (C rows, plus a check that docker exec itself succeeded); 6a / 6c / 7a from the watchdog's and output
-  watcher's state files. 6b and 7b are acceptance tests (acceptance.tests.ps1), not run here. 4b (snapshot)
-  is a TODO and always fails until it is written.
+  watcher's state files. 6b and 7b are acceptance tests (acceptance.tests.ps1), not run here. 4b (snapshot) runs
+  snapshot-check.ps1 as a separate process; it fails closed unless the approved commit, repo and folder are given.
   Verdict: exit 0 only if every expected check is present and passes. Any failure means: do not run.
 #>
 param(
@@ -15,6 +15,10 @@ param(
   [Parameter(Mandatory)][int]$BudgetSeconds,
   [string]$WatchdogStatePath,
   [string]$OutputWatchStatePath,
+  # 4b inputs, supplied by the trusted caller until the approval-record wiring exists (design §3.2 4b PM note).
+  [string]$RepoDir,
+  [string]$ApprovedCommit,
+  [string]$AllowedFolder,
   [string]$ResultPath
 )
 $ErrorActionPreference = "Stop"
@@ -55,12 +59,17 @@ $checks += Get-ConfigBOutputCheck -State $owState -Container $Container -OutDir 
   -ProcessAlive (Test-ProcessAlive -ProcessId (Get-Prop $owState 'pid') -StartUtc (Get-Prop $owState 'pid_start_utc')) `
   -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha
 
-# 4b: snapshot (TODO: not implemented; fails closed)
-try {
-  Test-ConfigBSnapshot -SnapshotDir $Workspace -ApprovedListPath ""
-  $checks += New-ConfigBCheck "4b" "snapshot matches the approved list" $true "checked"
-} catch {
-  $checks += New-ConfigBCheck "4b" "snapshot matches the approved list" $false $_.Exception.Message
+# 4b: snapshot equals the approved commit's tree (restricted to the allowed folder). Run as a separate read-only
+# process (snapshot-check.ps1). Without the trusted inputs it fails closed.
+$title4b = "snapshot matches the approved commit's tree"
+if (-not ($ApprovedCommit -and $RepoDir -and $AllowedFolder)) {
+  $checks += New-ConfigBCheck "4b" $title4b $false "no approved commit / repo / folder given (fails closed until the approval-record wiring exists)"
+} else {
+  $checkerOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot "snapshot-check.ps1") -RepoDir $RepoDir -Commit $ApprovedCommit `
+    -AllowedFolder $AllowedFolder -SnapshotDir $Workspace 2>&1
+  $checkerCode = $LASTEXITCODE
+  $checkerLast = (@($checkerOut | ForEach-Object { "$_" }) | Select-Object -Last 1)
+  $checks += New-ConfigBCheck "4b" $title4b ($checkerCode -eq 0) "snapshot-check exit=$checkerCode :: $checkerLast"
 }
 
 # Verdict

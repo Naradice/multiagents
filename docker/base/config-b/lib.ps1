@@ -454,12 +454,7 @@ function Get-ConfigBOutputCheck {
     "container=$(Get-Prop $State 'container') cap=$(Get-Prop $State 'cap_bytes') status=$(Get-Prop $State 'status') alive=$ProcessAlive"
 }
 
-# ── Snapshot (design §3.2 4b). TODO: not implemented. Decided: an automatic check run by a separate
-# process from the one that builds the snapshot. Fails closed until it is written. ──
-function Test-ConfigBSnapshot {
-  param([string]$SnapshotDir, [string]$ApprovedListPath)
-  throw "TODO: snapshot check (4b) is not implemented; the snapshot builder is not part of this change."
-}
+# ── Snapshot (design §3.2 4b) lives in snapshot.ps1 and runs in its own process (snapshot-check.ps1). ──
 
 # ── First-use gate (design §3.4). config B refuses to run until 6b and 7b passed on the current code. ──
 

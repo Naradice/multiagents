@@ -351,8 +351,19 @@ Check "7a: the output watcher record is checked (container, cap, folder, status,
   Assert-Fails @(Get-ConfigBOutputCheck -State $null -Container 'c1' -OutDir $out0 -ExpectedCapBytes 10GB -ProcessAlive $true -ScriptSha256 $owSha -LibSha256 $libSha -SandboxLibSha256 $sblSha) '7a'
 }
 
-Check "snapshot (4b) is a TODO that fails closed" {
-  Assert-Throws { Test-ConfigBSnapshot -SnapshotDir $WorkDir -ApprovedListPath "" } "TODO"
+# 4b has its own tests (snapshot.tests.ps1, no Docker needed). Here: the self-check fails 4b when no approved
+# commit is given, so the gate cannot open on a missing check.
+Check "4b fails closed when no approved commit is given" {
+  $r = Join-Path $WorkDir "selfcheck-no4b.json"
+  $n = New-TestName "no4b"
+  try {
+    Start-ConfigBTestContainer $n (Join-Path $WorkDir "ws-no4b") (Join-Path $WorkDir "out-no4b") @("sleep", "60")
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot "self-check.ps1") -Container $n -Workspace (Join-Path $WorkDir "ws-no4b") `
+      -OutDir (Join-Path $WorkDir "out-no4b") -BudgetSeconds 600 -ResultPath $r *> $null
+    $rep = Get-Content -LiteralPath $r -Raw | ConvertFrom-Json
+    $c4 = @($rep.checks | Where-Object { $_.Id -eq '4b' })[0]
+    Assert-True ((-not $c4.Pass) -and ($c4.Evidence -match 'no approved commit')) "4b did not fail closed: $($c4.Evidence)"
+  } finally { Remove-TestContainer $n }
 }
 
 # ── QA1: the gate covers every shared file it runs (lib.ps1 and sandbox-lib.ps1 too) ──
@@ -552,7 +563,7 @@ Check "E5: 10b catches GOOGLE_APPLICATION_CREDENTIALS in a real container" {
 }
 
 $selfRun = Join-Path $WorkDir "selfcheck"
-Check "self-check on a real config B container: every check passes except 4b (TODO)" {
+Check "self-check on a real config B container: every check passes except 4b (no approved commit given)" {
   $name = New-TestName "self"; $ws = Join-Path $WorkDir "ws-self"; $out = Join-Path $WorkDir "out-self"
   $wst = Join-Path $WorkDir "wd-self.json"; $ost = Join-Path $WorkDir "ow-self.json"
   $pw = $null; $po = $null

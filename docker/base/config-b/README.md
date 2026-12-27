@@ -7,7 +7,10 @@ runner is unchanged, no job uses config B, and there is no PR or merge yet.
 
 | file | what |
 |---|---|
-| `lib.ps1` | shared helpers: limits, deadline, `docker run` args for config B, host checks (1a, 2a, 3a, 3c, 5a-5c, 8a, 9a, 10a), probe checks (1b-1d, 2b, 2c, 3b, 4a, 5d, 8b, 9b, 10b), state checks (6a, 6c, 7a), process identity, the first-use gate, the 4b TODO stub |
+| `lib.ps1` | shared helpers: limits, deadline, `docker run` args for config B, host checks (1a, 2a, 3a, 3c, 5a-5c, 8a, 9a, 10a), probe checks (1b-1d, 2b, 2c, 3b, 4a, 5d, 8b, 9b, 10b), state checks (6a, 6c, 7a), process identity, the first-use gate |
+| `snapshot.ps1` | §3.2 4b: derives the approved list from the approved commit's git tree (allowed folder only, raw-byte sha256 via `git cat-file`), reads the snapshot folder, and fails closed on any extra, missing or changed file or folder, any reparse point, any non-regular tree entry (symlink, submodule), or an excluded name (`holdout`, `credential`). Writes nothing |
+| `snapshot-check.ps1` | the separate, read-only checker process for 4b (exit 0 = PASS, 1 = FAIL). `self-check.ps1` runs it as a child process |
+| `snapshot.tests.ps1` | 4b tests, no Docker: accepts the exact snapshot, rejects each kind of bad snapshot and bad approved tree, checks the checker's exit codes and that it writes nothing |
 | `watchdog.ps1` | §1: stops the container at `StartedAt + BudgetSeconds + GraceSeconds` (`docker stop -t 3`, `docker rm`); exit 124 on timeout; exit 0 only when the container is confirmed gone or exited |
 | `output-watch.ps1` | §2: 2 s poll of the `/out` folder; the size is read before the container state, and once more after it is gone; stops at `-CapBytes`, writes `OUTPUT_LIMIT_EXCEEDED.txt`; exit 3 |
 | `probe.sh` | §3.2 in-container denial probe, run through `docker exec -i ... sh -c 'tr -d ''\015'' | sh -s'` |
@@ -106,7 +109,7 @@ mutants are caught. The gate file location is not decided.
 - Budget source and manifest field (6c checks only that the given budget is positive and matches the watchdog record).
 - Approval-record id and overage approval (the output watcher stops every run over the cap).
 - Egress allowlist.
-- Snapshot builder and check (4b): `Test-ConfigBSnapshot` is a TODO that throws, so the self-check always fails until it exists.
+- Snapshot builder (not written; the check does not need it). The check (4b) is implemented, but the self-check fails 4b unless the approved commit, repo and folder are passed in. Fetching them from the approval record is part of the wiring (design §6.3, open). Symlink-in-snapshot rejection is tested only via a junction here (this host cannot create file symlinks without admin rights).
 - The watchers' retry on a docker error is covered by the classifier test (E3) and by code review, not by a live docker-failure test.
 - Gate file location (`-GatePath` is a parameter; no default).
 - Wiring into a runner: nothing calls `Assert-ConfigBGate` or the self-check yet.
