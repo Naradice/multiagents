@@ -1095,6 +1095,64 @@ Check "R3-real: a probe whose search cannot read a folder fails row 2c (ERR, not
   } finally { Remove-TestContainer $name }
 }
 
+# ══════════════ QA 2b (head ac3d0c4, PM revision 2026-12-27): auth folder and credential file must be proven, not assumed ══════════════
+# Each case makes /home/agent/.claude (and .credentials.json) into a shape the old probe read as absent (0) and runs the
+# real probe in a real container. The existing folder is moved aside first (root cannot remove agent-owned entries here).
+$script:AuthPrefix = 'if [ -e /home/agent/.claude ] || [ -L /home/agent/.claude ]; then mv /home/agent/.claude /home/agent/.claude.cfgb-orig; fi'
+function Invoke-AuthCase([string]$Tag, [string]$Setup) {
+  $name = New-TestName "q2b-$Tag"; $ws = Join-Path $WorkDir "ws-q2b-$Tag"; $out = Join-Path $WorkDir "out-q2b-$Tag"
+  try {
+    Start-ConfigBTestContainer $name $ws $out
+    $cmd = if ($Setup) { "$script:AuthPrefix && $Setup" } else { $script:AuthPrefix }
+    $o = & docker exec -u 0 $name sh -c $cmd 2>&1
+    Assert-True ($LASTEXITCODE -eq 0) "setup '$Tag' failed: $o"
+    $probe = Invoke-ConfigBProbe -Container $name
+    return [pscustomobject]@{ Values = $probe.Values; Checks = (Get-ConfigBProbeChecks -P $probe.Values) }
+  } finally { Remove-TestContainer $name }
+}
+
+# Controls: a positive proof of absence and a real, readable, empty folder both pass 2b with 0.
+Check "Q2b-control-absent: no .claude folder is a positive proof of absence (2b passes, entries 0, cred_absent yes)" {
+  $r = Invoke-AuthCase "absent" ""
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq '0') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')'"
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'cred_absent') -ceq 'yes') "cred_absent='$(Get-ConfigBProbeValue $r.Values 'cred_absent')'"
+  Assert-Passes $r.Checks '2b'
+}
+Check "Q2b-control-empty: a real, readable, empty .claude folder passes 2b with 0" {
+  $r = Invoke-AuthCase "empty" 'mkdir /home/agent/.claude'
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq '0') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')'"
+  Assert-Passes $r.Checks '2b'
+}
+
+# Negative cases: every one must be ERR and fail 2b. On ac3d0c4 the first three read as 0 (the folder "does not exist").
+Check "Q2b-neg-link-unreadable: .claude as a symbolic link to an unreadable target is ERR (fails 2b; ac3d0c4 gave 0)" {
+  $r = Invoke-AuthCase "linkro" 'ln -s /root/secret /home/agent/.claude'
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq 'ERR') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')', expected ERR"
+  Assert-Fails $r.Checks '2b'
+}
+Check "Q2b-neg-link-dangling: .claude as a dangling symbolic link is ERR (fails 2b; ac3d0c4 gave 0)" {
+  $r = Invoke-AuthCase "linkdang" 'ln -s /cfgb-no-such-target /home/agent/.claude'
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq 'ERR') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')', expected ERR"
+  Assert-Fails $r.Checks '2b'
+}
+Check "Q2b-neg-link-loop: .claude as a looping symbolic link is ERR (fails 2b; ac3d0c4 gave 0)" {
+  $r = Invoke-AuthCase "linkloop" 'ln -s .claude /home/agent/.claude'
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq 'ERR') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')', expected ERR"
+  Assert-Fails $r.Checks '2b'
+}
+Check "Q2b-neg-newline-name: a folder whose only entry is named with a newline counts 1 (fails 2b; ac3d0c4 gave 0)" {
+  # python writes the name with a real newline (a shell $(...) would strip it, and touch would then hit the folder).
+  $r = Invoke-AuthCase "newline" 'python3 -c ''import os; os.mkdir("/home/agent/.claude"); open("/home/agent/.claude/\n", "w").close()'''
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'auth_dir_entries') -ceq '1') "auth_dir_entries='$(Get-ConfigBProbeValue $r.Values 'auth_dir_entries')', expected 1"
+  Assert-Fails $r.Checks '2b'
+}
+Check "Q2b-neg-cred-dangling: a dangling .credentials.json is not proof of absence (cred_absent ERR, fails 2b)" {
+  $r = Invoke-AuthCase "creddang" 'mkdir /home/agent/.claude && ln -s /cfgb-no-such-target /home/agent/.claude/.credentials.json'
+  # A dangling link is an entry that exists: not absent ('no'), so the row fails.
+  Assert-True ((Get-ConfigBProbeValue $r.Values 'cred_absent') -ceq 'no') "cred_absent='$(Get-ConfigBProbeValue $r.Values 'cred_absent')', expected no"
+  Assert-Fails $r.Checks '2b'
+}
+
 # ══════════════ Verdict and gate record ══════════════
 $real6b = [bool]($script:r6b -and (Test-Case6bPass $script:r6b))
 $mut6b = [bool]($script:m6b -and -not (Test-Case6bPass $script:m6b))

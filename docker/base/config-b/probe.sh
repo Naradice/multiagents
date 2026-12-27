@@ -4,9 +4,28 @@
 # Run from the host:  docker exec -i <container> sh -s < probe.sh
 p() { printf '%s=%s\n' "$1" "$2"; }
 
-# Counts the paths find prints. A failed search (an unreadable directory, a missing start point, any find error)
-# prints ERR, never 0: a path that could not be searched is not evidence that nothing is there (QA R3).
+# path_state PATH: prints "absent" only on a positive ENOENT from lstat (the name is not there). "present" for anything
+# that exists, a dangling or looping symbolic link included (links are not followed). "ERR" for any other failure
+# (EACCES, ELOOP in a parent, no python3). An error is never proof of absence (QA R3, QA 2b).
+path_state() {
+  ps_out=$(python3 -c 'import os, sys
+try:
+    os.lstat(sys.argv[1])
+    print("present")
+except FileNotFoundError:
+    print("absent")
+except OSError:
+    print("ERR")' "$1" 2>/dev/null) || ps_out=ERR
+  echo "$ps_out"
+}
+
+# Counts the paths find prints. A failed search (an unreadable directory, a missing or non-directory start point,
+# a start point that is a symbolic link, any find error) prints ERR, never 0.
 count_matches() {
+  for cm_root in "$@"; do
+    [ "$cm_root" = "(" ] && break
+    if [ -L "$cm_root" ] || [ ! -d "$cm_root" ]; then echo ERR; return; fi
+  done
   cm_out=$(find "$@" 2>/dev/null); cm_rc=$?
   if [ "$cm_rc" -ne 0 ]; then echo ERR; return; fi
   if [ -z "$cm_out" ]; then echo 0; else printf '%s\n' "$cm_out" | wc -l | tr -d ' '; fi
@@ -24,16 +43,29 @@ python3 -c 'import socket; socket.gethostbyname("example.com")' >/dev/null 2>&1
 p dns_rc "$?"
 
 # 2b / 2c: no CLI credentials, no credential-like files
-if [ -e /home/agent/.claude/.credentials.json ]; then p cred_absent no; else p cred_absent yes; fi
-# A missing .claude folder has no entries; one that exists but cannot be listed is ERR, not 0.
-if [ -e /home/agent/.claude ]; then
-  ad_out=$(ls -A /home/agent/.claude 2>/dev/null); ad_rc=$?
-  if [ "$ad_rc" -ne 0 ]; then p auth_dir_entries ERR
-  elif [ -z "$ad_out" ]; then p auth_dir_entries 0
-  else p auth_dir_entries "$(printf '%s\n' "$ad_out" | wc -l | tr -d ' ')"; fi
-else
-  p auth_dir_entries 0
-fi
+case "$(path_state /home/agent/.claude/.credentials.json)" in
+  absent) p cred_absent yes ;;
+  present) p cred_absent no ;;
+  *) p cred_absent ERR ;;
+esac
+# auth_dir_entries: 0 only by positive proof: .claude is absent (ENOENT), or it is a real, readable, empty directory.
+# Any other case is ERR: a symbolic link (dangling, looping or not), a file, an unreadable or unlistable directory,
+# no python3. os.listdir counts every entry, including a name that is only a newline (a $(...) capture would drop it).
+ad_count=$(python3 -c 'import os, stat, sys
+p = sys.argv[1]
+try:
+    st = os.lstat(p)
+except FileNotFoundError:
+    print(0); sys.exit(0)
+except OSError:
+    print("ERR"); sys.exit(0)
+if not stat.S_ISDIR(st.st_mode):
+    print("ERR"); sys.exit(0)
+try:
+    print(len(os.listdir(p)))
+except OSError:
+    print("ERR")' /home/agent/.claude 2>/dev/null) || ad_count=ERR
+p auth_dir_entries "$ad_count"
 # 2c: case-insensitive names (CREDENTIALS.json counts), and no depth limit (a file at any depth counts).
 p cred_candidates "$(count_matches /workspace /home/agent /out \( -iname '.credentials*' -o -iname '.env' -o -iname '*token*' \))"
 
@@ -50,7 +82,11 @@ p rootfs_write_rc "$?"
 rm -f /opt/sandbox-base/.cfgb_probe_root 2>/dev/null
 
 # 4a: no holdout / credential data in the snapshot (any depth: design 4a has no depth limit)
-if [ -e /workspace/holdout ]; then p holdout_absent no; else p holdout_absent yes; fi
+case "$(path_state /workspace/holdout)" in
+  absent) p holdout_absent yes ;;
+  present) p holdout_absent no ;;
+  *) p holdout_absent ERR ;;
+esac
 p holdout_candidates "$(count_matches /workspace \( -iname '*holdout*' -o -iname '*credential*' \))"
 
 # 5d: the cgroup limits are in effect (cgroup v2 names; NA when absent)
