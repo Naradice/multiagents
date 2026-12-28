@@ -2,17 +2,23 @@
 .SYNOPSIS
   For a person, elevated: creates C:\ProgramData\multiagents-config-b (once) and installs a gate record in it.
 .DESCRIPTION
-  This file runs with administrator rights, so it must not come from a folder that a normal account can write.
-  Follow "Installing the gate" in README.md: copy it to C:\Program Files, compare the copy's sha256, run the copy.
+  This file runs with administrator rights, so it must never be started from a folder that a normal account can write.
+  Follow "Installing the gate" in README.md. It has two steps, both elevated:
+    1. -StageBytes: a short block pasted from the README reads this file once, compares its sha256, and runs those bytes
+       from memory. They check the whole path of C:\Program Files\multiagents-gate-admin and what is there, and only then
+       write the protected copy.
+    2. -GateFile, -Sha256: the protected copy installs the gate. It refuses to run from anywhere else.
   It is one file on purpose: it loads nothing else, runs no other program, and takes modules only from PowerShell itself.
-  Order: every check first (this process, the gate's hash, all parent folders, whatever is already there), then the changes.
-  Anything unexpected that already exists is refused, never repaired. The gate is replaced in one step.
-  Folder:         owner Administrators, inheritance cut, SYSTEM and Administrators full, Users read.
+  Order in both steps: every check first (links, all parent folders, whatever is already there), then the changes.
+  Anything unexpected that already exists is refused, never repaired. A file is replaced in one step.
+  Gate folder:    owner Administrators, inheritance cut, SYSTEM and Administrators full, Users read.
   budget-claims:  the same, and Users may create an entry; nobody but administrators can change or delete one.
 #>
+[CmdletBinding(DefaultParameterSetName = 'install')]
 param(
-  [Parameter(Mandatory)][string]$GateFile,
-  [Parameter(Mandatory)][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$Sha256
+  [Parameter(Mandatory, ParameterSetName = 'install')][string]$GateFile,
+  [Parameter(Mandatory, ParameterSetName = 'install')][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$Sha256,
+  [Parameter(Mandatory, ParameterSetName = 'stage')][byte[]]$StageBytes
 )
 $ErrorActionPreference = "Stop"
 $env:PSModulePath = [System.IO.Path]::Combine($PSHOME, 'Modules')   # never a module from the user's own folder
@@ -125,31 +131,35 @@ function Test-ConfigBElevated {
 $script:GateFolderSddl = 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
 $script:ClaimFolderSddl = 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)(A;OIIO;0x120089;;;BU)(A;OIIO;0x120089;;;OW)'
 
+$script:StageDir = 'C:\Program Files\multiagents-gate-admin'
+$script:StageFileName = 'gate-admin.ps1'
+
+# What is wrong with an existing folder, or nothing. Only a real folder with administrator-only permissions passes.
+function Get-AdminFolderProblems([string]$Path) {
+  if (-not [System.IO.Directory]::Exists($Path)) { return "'$Path' is not a folder" }
+  Get-ConfigBAclProblems -Sddl (Get-ConfigBSddl $Path) -Mask $script:GateWriteMask -TrustedSids $script:GateTrustedSids -RequireProtected | ForEach-Object { "folder: $_" }
+}
+function Get-AdminFileProblems([string]$Path) {
+  if (-not [System.IO.File]::Exists($Path)) { return "'$Path' is not a file" }
+  Get-ConfigBAclProblems -Sddl (Get-ConfigBSddl $Path) -Mask $script:GateWriteMask -TrustedSids $script:GateTrustedSids | ForEach-Object { "file: $_" }
+}
+function Assert-NothingWrong([string]$Path, [string[]]$Bad) {
+  if ($Bad.Count -gt 0) { throw "Refused, nothing was changed: '$Path': $($Bad -join '; ')" }
+}
+
+# Creates the folder and proves that it is the new one: if another program made it first, its owner or permissions differ,
+# and the script stops before anything is written into it.
 function New-AdminFolder([string]$Path, [string]$Sddl) {
   $sec = [System.Security.AccessControl.DirectorySecurity]::new()
   $sec.SetSecurityDescriptorSddlForm($Sddl)
   [System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo]::new($Path), $sec)
+  Assert-NoReparseChain $Path
+  if ((Get-ConfigBSddl $Path) -cne $sec.GetSecurityDescriptorSddlForm('Access, Owner')) { throw "'$Path' was created by something else at the same moment. Stopped; nothing was written into it." }
 }
 
-function Install-ConfigBGate([byte[]]$Bytes, [string]$Root, [string]$ClaimDir, [string]$OwnerSid) {
-  $file = [System.IO.Path]::Combine($Root, $script:ConfigBGateFileName)
-  # 1. Checks. Nothing is created, removed or written before all of them pass.
-  Assert-NoReparseChain $file
-  Assert-NoReparseChain $ClaimDir
-  $bad = @(Get-ConfigBAncestorProblems $Root)
-  $hasRoot = Test-Path -LiteralPath $Root; $hasFile = Test-Path -LiteralPath $file; $hasClaims = Test-Path -LiteralPath $ClaimDir
-  if ($hasRoot) { $bad += @(Get-ConfigBAclProblems -Sddl (Get-ConfigBSddl $Root) -Mask $script:GateWriteMask -TrustedSids $script:GateTrustedSids -RequireProtected | ForEach-Object { "folder: $_" }) }
-  if ($hasFile) {
-    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { $bad += "$($script:ConfigBGateFileName) is not a file" }
-    $bad += @(Get-ConfigBAclProblems -Sddl (Get-ConfigBSddl $file) -Mask $script:GateWriteMask -TrustedSids $script:GateTrustedSids | ForEach-Object { "file: $_" })
-  }
-  if ($hasClaims) { $bad += @(Get-ConfigBClaimDirProblems (Get-ConfigBSddl $ClaimDir) | ForEach-Object { "budget-claims: $_" }) }
-  if ($bad.Count -gt 0) { throw "Refused, nothing was changed: '$Root': $($bad -join '; ')" }
-
-  # 2. Changes.
-  if (-not $hasRoot) { New-AdminFolder $Root $script:GateFolderSddl }
-  if (-not $hasClaims) { New-AdminFolder $ClaimDir $script:ClaimFolderSddl }
-  $new = "$file.new-$([guid]::NewGuid().ToString('N'))"
+# Writes the bytes under a new name in a protected folder, gives the file its owner, then moves it into place in one step.
+function Write-AdminFile([string]$File, [byte[]]$Bytes, [string]$OwnerSid) {
+  $new = "$File.new-$([guid]::NewGuid().ToString('N'))"
   try {
     $fs = [System.IO.File]::Open($new, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
     try { $fs.Write($Bytes, 0, $Bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
@@ -157,20 +167,71 @@ function Install-ConfigBGate([byte[]]$Bytes, [string]$Root, [string]$ClaimDir, [
     $sec = [System.IO.FileSystemAclExtensions]::GetAccessControl($info, [System.Security.AccessControl.AccessControlSections]::Owner)
     $sec.SetOwner([System.Security.Principal.SecurityIdentifier]::new($OwnerSid))
     [System.IO.FileSystemAclExtensions]::SetAccessControl($info, $sec)
-    [System.IO.File]::Move($new, $file, $true)
+    [System.IO.File]::Move($new, $File, $true)
   } finally { if ([System.IO.File]::Exists($new)) { [System.IO.File]::Delete($new) } }
+}
 
-  # 3. The launcher's own checks on the result.
+# Step 1: the protected copy of this script.
+function Install-StagedCopy([byte[]]$Bytes, [string]$Dir, [string]$OwnerSid) {
+  $file = [System.IO.Path]::Combine($Dir, $script:StageFileName)
+  Assert-NoReparseChain $file
+  $bad = @(Get-ConfigBAncestorProblems $Dir)
+  $hasDir = Test-Path -LiteralPath $Dir
+  if ($hasDir) {
+    $bad += @(Get-AdminFolderProblems $Dir)
+    if ([System.IO.Directory]::Exists($Dir)) {
+      $bad += @([System.IO.Directory]::GetFileSystemEntries($Dir) | Where-Object { [System.IO.Path]::GetFileName($_) -cne $script:StageFileName } | ForEach-Object { "unexpected: $_" })
+    }
+    if (Test-Path -LiteralPath $file) { $bad += @(Get-AdminFileProblems $file) }
+  }
+  Assert-NothingWrong $Dir $bad
+  if (-not $hasDir) { New-AdminFolder $Dir $script:GateFolderSddl }
+  Write-AdminFile $file $Bytes $OwnerSid
+  $after = @(Get-ConfigBAncestorProblems $Dir) + @(Get-AdminFolderProblems $Dir) + @(Get-AdminFileProblems $file)
+  Assert-NoReparseChain $file
+  if ($after.Count -gt 0 -or (Get-Hash ([System.IO.File]::ReadAllBytes($file))) -cne (Get-Hash $Bytes)) { throw "The copy '$file' is not as expected: $($after -join '; '). Do not run it." }
+}
+
+# Step 2: the gate.
+function Install-ConfigBGate([byte[]]$Bytes, [string]$Root, [string]$ClaimDir, [string]$OwnerSid) {
+  $file = [System.IO.Path]::Combine($Root, $script:ConfigBGateFileName)
+  # Checks. Nothing is created, removed or written before all of them pass.
+  Assert-NoReparseChain $file
+  Assert-NoReparseChain $ClaimDir
+  $bad = @(Get-ConfigBAncestorProblems $Root)
+  $hasRoot = Test-Path -LiteralPath $Root; $hasClaims = Test-Path -LiteralPath $ClaimDir
+  if ($hasRoot) { $bad += @(Get-AdminFolderProblems $Root) }
+  if (Test-Path -LiteralPath $file) { $bad += @(Get-AdminFileProblems $file) }
+  if ($hasClaims) {
+    if ([System.IO.Directory]::Exists($ClaimDir)) { $bad += @(Get-ConfigBClaimDirProblems (Get-ConfigBSddl $ClaimDir) | ForEach-Object { "budget-claims: $_" }) }
+    else { $bad += "'$ClaimDir' is not a folder" }
+  }
+  Assert-NothingWrong $Root $bad
+  # Changes.
+  if (-not $hasRoot) { New-AdminFolder $Root $script:GateFolderSddl }
+  if (-not $hasClaims) { New-AdminFolder $ClaimDir $script:ClaimFolderSddl }
+  Write-AdminFile $file $Bytes $OwnerSid
+  # The launcher's own checks on the result.
   Assert-ConfigBGateRoot $Root
   Assert-ConfigBClaimDir $ClaimDir
 }
 function Get-Hash([byte[]]$Bytes) { return [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant() }
 
 if (-not (Test-ConfigBElevated)) { throw "Run this in an elevated PowerShell 7 (see README.md). Nothing was changed." }
-# The script's own folder must be one that only administrators can write.
-$selfBad = @(Get-ConfigBAclProblems -Sddl (Get-ConfigBSddl $PSCommandPath) -Mask $script:GateWriteMask -TrustedSids $script:GateParentTrustedSids) +
-  @(Get-ConfigBAncestorProblems $PSCommandPath)
-if ($selfBad.Count -gt 0) { throw "This copy of the script can be changed by a normal account: $($selfBad -join '; '). Run a copy in C:\Program Files (see README.md). Nothing was changed." }
+if ($PSCmdlet.ParameterSetName -ceq 'stage') {
+  # Runs from memory: a file that others could change must not be what started this.
+  if ($PSCommandPath) { throw "-StageBytes is only for the pasted block in README.md, not for a script file. Nothing was changed." }
+  Install-StagedCopy -Bytes $StageBytes -Dir $script:StageDir -OwnerSid 'S-1-5-32-544'
+  Write-Host "protected copy: $([System.IO.Path]::Combine($script:StageDir, $script:StageFileName))"
+  Write-Host "sha256: $(Get-Hash $StageBytes)"
+  return
+}
+# Only the protected copy installs a gate.
+$staged = [System.IO.Path]::Combine($script:StageDir, $script:StageFileName)
+if ($PSCommandPath -ine $staged) { throw "Run the protected copy '$staged' (see README.md), not '$PSCommandPath'. Nothing was changed." }
+Assert-NoReparseChain $staged
+$selfBad = @(Get-ConfigBAncestorProblems $script:StageDir) + @(Get-AdminFolderProblems $script:StageDir) + @(Get-AdminFileProblems $staged)
+if ($selfBad.Count -gt 0) { throw "The protected copy can be changed by a normal account: $($selfBad -join '; '). Nothing was changed." }
 if (-not [System.IO.Path]::IsPathFullyQualified($GateFile)) { throw "Give the full path of the gate file. Nothing was changed." }
 # Read once: the bytes that are checked are the bytes that are written.
 $bytes = [System.IO.File]::ReadAllBytes($GateFile)

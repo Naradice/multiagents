@@ -11,6 +11,8 @@
     run-foreign-id          `docker run` creates ours, then reports a FOREIGN id  (R2-c)
     inspect-fail            every `docker inspect` fails                         (R2-c)
     run-fail-ps-fail        `docker run` fails, and the label lookup fails       (R2-c)
+    ps-fail                 only the label lookup fails                          (T-120 QA F1)
+    run-refuse              `docker run` fails and creates nothing               (T-120 QA F1, control)
     hang-info               `docker info` never answers                          (R1/QA3-d)
     hang-run                `docker run` creates ours, then never answers        (R1/QA3-d)
     hang-run-ps             the same, and the label lookup never answers         (R1/QA3-d)
@@ -82,7 +84,8 @@ New-Item -ItemType Directory -Path $shimDir | Out-Null
 if (`$mode -match 'stop-rm-fail' -and (`$cmd -eq 'stop' -or `$cmd -eq 'rm')) { exit 1 }
 if (`$mode -eq 'rm-fail' -and `$cmd -eq 'rm') { exit 1 }
 if ((`$mode -eq 'run-fail' -or `$mode -eq 'run-fail-ps-fail') -and `$cmd -eq 'run') { `$null = & `$real @args 2>&1; exit 1 }
-if (`$mode -eq 'run-fail-ps-fail' -and `$cmd -eq 'ps') { exit 1 }
+if (`$mode -in @('run-fail-ps-fail', 'ps-fail') -and `$cmd -eq 'ps') { exit 1 }
+if (`$mode -eq 'run-refuse' -and `$cmd -eq 'run') { exit 125 }
 if (`$mode -eq 'run-foreign-id' -and `$cmd -eq 'run') { `$null = & `$real @args 2>&1; Write-Output `$env:CFGB_FOREIGN_ID; exit 0 }
 if (`$mode -eq 'inspect-fail' -and `$cmd -eq 'inspect') { exit 1 }
 if (`$env:CFGB_SHIM_RUNDIR -and (`$cmd -eq 'inspect' -or `$cmd -eq 'exec') -and (`$args -join ' ') -match 'python_version|\{\{\.Image\}\}') {
@@ -182,6 +185,21 @@ function Stop-RecordedWatchers([string]$RunDir) {
     if (Test-Path $p) { $s = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json; if ($s.pid) { Stop-Process -Id ([int]$s.pid) -Force -ErrorAction SilentlyContinue } }
   }
 }
+# T-120: the launcher has ended but its container still runs on the snapshot. Tries to change the snapshot from the host, and
+# reads it from the container. Ok only if every change fails and the container still reads the original.
+function Test-SnapshotStillProtected([string]$RunDir, [string]$Name) {
+  $s = Join-Path $RunDir "snapshot"; $through = @()
+  foreach ($op in @(@("rewrite", { [IO.File]::WriteAllText("$s\README.txt", 'x') }), @("delete", { [IO.File]::Delete("$s\README.txt") }), @("rename", { [IO.File]::Move("$s\README.txt", "$s\r2.txt") }),
+      @("add", { [IO.File]::WriteAllText("$s\sympy.py", 'x') }), @("rename folder", { [IO.Directory]::Move("$s\data", "$s\d2") }), @("rename snapshot", { [IO.Directory]::Move($s, "$s-2") }))) {
+    try { $null = & $op[1]; $through += $op[0] } catch { }
+  }
+  $state = Get-ContainerState $Name
+  $seen = (& $realDocker exec $Name cat /workspace/README.txt 2>&1 | Out-String).Trim() -ceq "harmless test input"
+  return [pscustomobject]@{ Ok = ($state -ceq "running" -and $through.Count -eq 0 -and $seen); Text = "container $state, host changes that succeeded: $($through.Count) $($through -join ', '), the container reads the original=$seen" }
+}
+# The README's commands, after the container is gone.
+function Remove-DenyEntries([string]$RunDir) { & icacls $RunDir /remove:d '*S-1-1-0' *> $null; & icacls (Join-Path $RunDir "snapshot") /remove:d '*S-1-1-0' *> $null }
+function Get-DenyCount([string]$RunDir) { return @(@(& icacls $RunDir) + @(& icacls (Join-Path $RunDir "snapshot")) | Where-Object { $_ -match 'DENY' }).Count }
 function Get-RunFolder([string]$Tag) { return (Join-Path $work "run-$Tag") }
 
 # A foreign container that must survive every test untouched: created and started by the test itself.
@@ -318,18 +336,12 @@ Add-Result "QA3c" ($r.Code -ne 0 -and $rec.outcome -ceq "teardown_unconfirmed" -
   "stop and rm fail with a long workload: outcome=$($rec.outcome), teardown_confirmed=$($rec.teardown_confirmed), abandoned=$($rec.workload_abandoned), exit $($r.Code), $([int]$r.Seconds) s"
 Add-Result "QA3c-id" ($rec.container_id -match '\A[0-9a-f]{64}\z' -and $stillThere -ne $null) `
   "recovery identity kept in run.json and the container is reported still present (state: $stillThere), not claimed stopped"
-# T-120 R3: the launcher has ended, the container still runs on the snapshot. The host must still be unable to change it.
-$s = Join-Path $run "snapshot"; $through = @()
-foreach ($op in @(@("rewrite", { [IO.File]::WriteAllText("$s\README.txt", 'x') }), @("delete", { [IO.File]::Delete("$s\README.txt") }), @("rename", { [IO.File]::Move("$s\README.txt", "$s\r2.txt") }),
-    @("add", { [IO.File]::WriteAllText("$s\sympy.py", 'x') }), @("rename folder", { [IO.Directory]::Move("$s\data", "$s\d2") }), @("rename snapshot", { [IO.Directory]::Move($s, "$s-2") }))) {
-  try { $null = & $op[1]; $through += $op[0] } catch { }
-}
-$seen = (& $realDocker exec $name cat /workspace/README.txt 2>&1 | Out-String).Trim()
-Add-Result "LK3" ($stillThere -ceq "running" -and $through.Count -eq 0 -and $seen -ceq "harmless test input") `
-  "teardown unconfirmed, launcher gone, container $stillThere`: host changes that succeeded: $($through.Count) $($through -join ', '); the container reads the original=$($seen -ceq 'harmless test input')"
+# T-120 R3: the launcher has ended, the container still runs on the snapshot.
+$p = Test-SnapshotStillProtected $run $name
+Add-Result "LK3" ($p.Ok -and $rec.snapshot_deny_kept -eq $true) "teardown unconfirmed, launcher gone: $($p.Text)"
 Remove-TestContainer $name
 Stop-RecordedWatchers $run
-& icacls $run /remove:d '*S-1-1-0' *> $null; & icacls $s /remove:d '*S-1-1-0' *> $null
+Remove-DenyEntries $run
 
 # R1: the watchdog dies before the workload exec, stop and rm work -> watcher_died, container removed, bounded.
 $run = Get-RunFolder "kill-before-exec"; $name = "${prefix}kbe"
@@ -356,6 +368,13 @@ $r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "run-fai
 $rec = Read-Record $run
 Add-Result "R2a" ($r.Code -ne 0 -and $rec.outcome -ceq "container_run_failed" -and ($null -eq (Get-ContainerState $name))) `
   "partial create removed by its verified label -> outcome=$($rec.outcome), container left=$($null -ne (Get-ContainerState $name))"
+$partialDeny = Get-DenyCount $run
+# Control for LK4-LK6: when docker confirms that nothing is left, the deny entries go.
+$run = Get-RunFolder "run-refuse"; $name = "${prefix}rr"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "run-refuse"
+$rec = Read-Record $run
+Add-Result "LK7" ($partialDeny -eq 0 -and $rec.outcome -ceq "container_run_failed" -and $rec.snapshot_deny_kept -eq $false -and (Get-DenyCount $run) -eq 0) `
+  "partial container removed, or none created: deny entries left $partialDeny and $(Get-DenyCount $run) (outcome=$($rec.outcome))"
 }
 
 if (Test-Group 'hang-run') {
@@ -436,7 +455,16 @@ $left = Get-ContainerState $name
 Add-Result "R2c-2" ($r.Code -ne 0 -and $rec.outcome -ceq "ownership_unverified" -and $rec.container_id -eq $null -and (Test-ForeignIntact)) `
   "inspect fails -> outcome=$($rec.outcome), nothing claimed owned, unverified ids recorded=$(@($rec.unverified_container_ids).Count), foreign untouched"
 Add-Result "R2c-2b" ($null -ne $left) "our unverified container is left as it is (state: $left) for the operator to recover; it was not stopped"
-Remove-TestContainer $name
+$p = Test-SnapshotStillProtected $run $name
+Add-Result "LK4" ($p.Ok -and $rec.snapshot_deny_kept -eq $true) "every inspect fails: $($p.Text)"
+Remove-TestContainer $name; Remove-DenyEntries $run
+
+$run = Get-RunFolder "ps-fail"; $name = "${prefix}pf"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "ps-fail"
+$rec = Read-Record $run
+$p = Test-SnapshotStillProtected $run $name
+Add-Result "LK5" ($r.Code -ne 0 -and $rec.outcome -ceq "ownership_unverified" -and $p.Ok -and $rec.snapshot_deny_kept -eq $true) "the label lookup fails (outcome=$($rec.outcome)): $($p.Text)"
+Remove-TestContainer $name; Remove-DenyEntries $run
 
 # ── R2-c: docker run fails and the label lookup fails. Cleanup is recorded as unknown; nothing else is touched. ──
 $run = Get-RunFolder "label-fail"; $name = "${prefix}lf"
@@ -444,7 +472,9 @@ $r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "run-fai
 $rec = Read-Record $run
 Add-Result "R2c-3" ($r.Code -ne 0 -and $rec.outcome -ceq "container_run_failed" -and "$($rec.cleanup)" -match 'unknown' -and (Test-ForeignIntact)) `
   "label lookup fails -> outcome=$($rec.outcome), cleanup recorded as: $($rec.cleanup); foreign untouched"
-Remove-TestContainer $name
+$p = Test-SnapshotStillProtected $run $name
+Add-Result "LK6" ($p.Ok -and $rec.snapshot_deny_kept -eq $true) "docker run and the label lookup fail: $($p.Text)"
+Remove-TestContainer $name; Remove-DenyEntries $run
 }
 
 if (Test-Group 'lock') {

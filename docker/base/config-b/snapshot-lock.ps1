@@ -2,9 +2,11 @@
 # Dot-source after snapshot.ps1. Two controls together:
 #   1. deny entries for Everyone: on the snapshot folder, inherited, against adding, writing and deleting (so also renaming);
 #      on its parent (the run folder, not inherited) against deleting children, or the snapshot folder itself could be renamed.
-#      They need no running process: they hold also when the launcher is gone;
+#      They need no running process: they protect the folder's content also when the launcher is gone;
 #   2. every file held open for reading, sharing reads only: no write, delete or rename while the handle lives. A folder that
 #      holds an open file cannot be renamed or deleted either (git has no empty folders, so that is every folder).
+# Limit: when no process of the run is left (launcher and both watchers), the run folder itself, or a folder above it, can be
+# renamed and another put in its place. Refusing that would need a deny entry on folders that other runs share.
 # Limit: the same Windows account can remove the entry, or end the launcher. Then the run does not end as "ok", or the check
 # after the run finds the change; a change that is undone before that check is not seen.
 

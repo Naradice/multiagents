@@ -28,7 +28,13 @@ function Read-ConfigBRunBudget {
     } catch { throw "Run budget $BudgetId could not be read from Study Manager: $($_.Exception.Message)" }
   } finally { $client.Dispose() }
   if ($status -ne 200) { throw "Run budget $BudgetId could not be read from Study Manager (HTTP $status)." }
-  try { $b = Get-Prop (ConvertFrom-Json $body) 'data' } catch { throw "Run budget $BudgetId could not be read: the answer is not JSON." }
+  # 'data' must be one object that names each field once: a list, or a second value for a field, is not an answer.
+  try {
+    $data = [System.Text.Json.JsonDocument]::Parse($body).RootElement.GetProperty('data')
+    $names = @(if ("$($data.ValueKind)" -ceq 'Object') { $data.EnumerateObject() | ForEach-Object { $_.Name } })
+    $b = Get-Prop (ConvertFrom-Json $body) 'data'
+  } catch { throw "Run budget $BudgetId could not be read: the answer is not JSON with 'data'." }
+  if ($names.Count -eq 0 -or @($names | Sort-Object -Unique -CaseSensitive).Count -ne $names.Count) { throw "Run budget $BudgetId refused: 'data' is not one object with each field once." }
 
   # Whole JSON numbers only: a string, a fraction, true or a missing field never matches.
   foreach ($want in @(@('id', $BudgetId), @('node_id', $ExperimentId), @('delegation_id', $DelegationId), @('output_cap_bytes', [long]$script:ConfigBOutputCapBytes))) {

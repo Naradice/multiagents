@@ -58,24 +58,25 @@ Check "G8: gate-admin.ps1 loads nothing from its folder, and its copied rules ar
   $admin = & $parse 'gate-admin.ps1'
   Assert-True (@($admin.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and ("$($a.InvocationOperator)" -ne 'Unknown') }, $true)).Count -eq 0) "it dot-sources or calls something by path"
   $src = @{}; foreach ($f in 'gate-root.ps1', 'snapshot.ps1') { foreach ($x in (& $parse $f).FindAll($isFn, $false)) { $src[$x.Name] = $x.Extent.Text -replace "`r" } }
-  $own = @('New-AdminFolder', 'Install-ConfigBGate', 'Get-Hash'); $n = 0
+  $own = @('Get-AdminFolderProblems', 'Get-AdminFileProblems', 'Assert-NothingWrong', 'New-AdminFolder', 'Write-AdminFile', 'Install-StagedCopy', 'Install-ConfigBGate', 'Get-Hash'); $n = 0
   foreach ($x in $admin.FindAll($isFn, $false)) { if ($own -cnotcontains $x.Name) { $n++; Assert-True ($src[$x.Name] -ceq ($x.Extent.Text -replace "`r")) "$($x.Name) differs" } }
   $vars = { param($f) @(Get-Content -LiteralPath (Join-Path $PSScriptRoot $f) | Where-Object { $_ -match '^\$script:(ConfigB|Gate(Trusted|Parent|Write))' }) -join "`n" }
   Assert-True ($n -eq 9 -and (& $vars 'gate-admin.ps1') -ceq (& $vars 'gate-root.ps1')) "$n functions compared; the constants must be equal"
 }
 # The installer's own steps, for real, on temp folders: its functions are loaded with this account added to the trusted ones.
 $adminFns = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'gate-admin.ps1'), [ref]$null, [ref]$null).FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) |
-  Where-Object { $_.Name -cin 'New-AdminFolder', 'Install-ConfigBGate' } | ForEach-Object { $_.Extent.Text }
+  Where-Object { $_.Name -cin 'Get-AdminFolderProblems', 'Get-AdminFileProblems', 'Assert-NothingWrong', 'New-AdminFolder', 'Write-AdminFile', 'Install-StagedCopy', 'Install-ConfigBGate', 'Get-Hash' } | ForEach-Object { $_.Extent.Text }
 $installer = Join-Path $work 'installer.ps1'
-[IO.File]::WriteAllText($installer, (@('param($Root, $Claims, $Text)', '$ErrorActionPreference = "Stop"') + @('snapshot', 'gate-root' | ForEach-Object { ". '$(Join-Path $PSScriptRoot "$_.ps1")'" }) + @(
+[IO.File]::WriteAllText($installer, (@('param($Root, $Claims, $Text, $What)', '$script:StageFileName = "gate-admin.ps1"', '$ErrorActionPreference = "Stop"') + @('snapshot', 'gate-root' | ForEach-Object { ". '$(Join-Path $PSScriptRoot "$_.ps1")'" }) + @(
   "`$script:GateTrustedSids += '$me'; `$script:GateParentTrustedSids += '$me'",
   # The user's Temp folder may name other local accounts (S-1-5-21-...): accepted here as parents only. Groups such as Users are not.
   "`$script:GateParentTrustedSids += @($((@([Security.AccessControl.RawSecurityDescriptor]::new((Get-ConfigBSddl $work)).DiscretionaryAcl | ForEach-Object { $_.SecurityIdentifier.Value } | Where-Object { $_ -like 'S-1-5-21-*' } | Sort-Object -Unique) | ForEach-Object { "'$_'" }) -join ', '))",
   "`$script:GateFolderSddl = '$($good.Replace('O:BA', "O:$me").Replace('(A;OICI;FA;;;BA)', "(A;OICI;FA;;;BA)(A;OICI;FA;;;$me)"))'",
   "`$script:ClaimFolderSddl = '$($goodClaims.Replace('O:BA', "O:$me"))'") + $adminFns +
-  @("Install-ConfigBGate -Bytes ([Text.Encoding]::UTF8.GetBytes(`$Text)) -Root `$Root -ClaimDir `$Claims -OwnerSid '$me'")) -join "`n")
-function Invoke-Installer([string]$Root, [string]$Text) {
-  $r = Invoke-Bounded "pwsh" @("-NoProfile", "-File", $installer, $Root, "$Root\budget-claims", $Text) 60
+  @("`$b = [Text.Encoding]::UTF8.GetBytes(`$Text)",
+    "if (`$What -ceq 'stage') { Install-StagedCopy -Bytes `$b -Dir `$Root -OwnerSid '$me' } else { Install-ConfigBGate -Bytes `$b -Root `$Root -ClaimDir `$Claims -OwnerSid '$me' }")) -join "`n")
+function Invoke-Installer([string]$Root, [string]$Text, [string]$What = 'gate') {
+  $r = Invoke-Bounded "pwsh" @("-NoProfile", "-File", $installer, $Root, "$Root\budget-claims", $Text, $What) 60
   return [pscustomobject]@{ Code = $r.ExitCode; Text = "$($r.Out)$($r.Err)" -replace '\e\[[0-9;]*m', '' -replace '\s*\r?\n\s*\|?\s*', ' ' }
 }
 Check "G9: the install steps create, then replace in one step; claims can be made once and not changed, deleted or re-permitted" {
@@ -98,6 +99,8 @@ Check "G10: an unsafe existing folder, file, claim folder, link or parent is ref
   $state = { param($d) (@(Get-ChildItem -LiteralPath $d -Recurse -Force | ForEach-Object { "$($_.FullName)|$(Get-ConfigBSddl $_.FullName)|$(if (-not $_.PSIsContainer) { [IO.File]::ReadAllText($_.FullName) })" }) + (Get-ConfigBSddl $d)) -join "`n" }
   $cases = [ordered]@{
     'folder:' = { param($d) New-Item -ItemType Directory -Path $d | Out-Null }
+    "g' is not a folder" = { param($d) [IO.File]::WriteAllText($d, 'a file') }
+    "budget-claims' is not a folder" = { param($d) $null = Invoke-Installer $d 'old'; & icacls "$d\budget-claims" /grant "*${me}:F" *> $null; [IO.Directory]::Delete("$d\budget-claims"); [IO.File]::WriteAllText("$d\budget-claims", 'a file') }
     'file:' = { param($d) $null = Invoke-Installer $d 'old'; & icacls "$d\gate.json" /grant '*S-1-5-32-545:M' *> $null }
     'is not a file' = { param($d) $null = Invoke-Installer $d 'old'; [IO.File]::Delete("$d\gate.json"); New-Item -ItemType Directory -Path "$d\gate.json" | Out-Null }
     'budget-claims:' = { param($d) $null = Invoke-Installer $d 'old'; & icacls "$d\budget-claims" /grant '*S-1-5-32-545:(DC)' *> $null }
@@ -111,16 +114,60 @@ Check "G10: an unsafe existing folder, file, claim folder, link or parent is ref
     Assert-True ($r.Code -ne 0 -and $r.Text -match 'nothing was changed' -and $r.Text -match [regex]::Escape($k)) "$k exit $($r.Code): $($r.Text)"
     Assert-True ((& $state $p) -ceq $before) "$k something changed"
   }
+  Assert-True ($i -eq 7) "$i cases"
   $t = Join-Path $work 'link-target'; New-Item -ItemType Directory -Path $t | Out-Null
   & cmd /c mklink /J "$work\link-root" "$t" | Out-Null
   $r = Invoke-Installer "$work\link-root" 'new'
   Assert-True ($r.Code -ne 0 -and $r.Text -match 'reparse point' -and @(Get-ChildItem -LiteralPath $t -Force).Count -eq 0) "link: $($r.Text)"
 }
+Check "G11: the protected copy is created, then replaced; every unsafe or unexpected thing already there is refused with nothing changed" {
+  $d = Join-Path $work "stage"
+  $r = Invoke-Installer $d 'one' 'stage'; Assert-True ($r.Code -eq 0 -and [IO.File]::ReadAllText("$d\gate-admin.ps1") -ceq 'one') "first: $($r.Text)"
+  $r = Invoke-Installer $d 'two' 'stage'; Assert-True ($r.Code -eq 0 -and [IO.File]::ReadAllText("$d\gate-admin.ps1") -ceq 'two') "second: $($r.Text)"
+  $state = { param($d) (@(Get-ChildItem -LiteralPath $d -Recurse -Force | ForEach-Object { "$($_.FullName)|$(Get-ConfigBSddl $_.FullName)|$(if (-not $_.PSIsContainer) { [IO.File]::ReadAllText($_.FullName) })" }) + (Get-ConfigBSddl $d)) -join "`n" }
+  $cases = [ordered]@{
+    'folder: permissions are inherited' = { param($d) New-Item -ItemType Directory -Path $d | Out-Null }
+    'folder: S-1-5-32-545 may write' = { param($d) $null = Invoke-Installer $d 'old' 'stage'; & icacls $d /grant '*S-1-5-32-545:(WD)' *> $null }
+    'file: S-1-5-32-545 may write' = { param($d) $null = Invoke-Installer $d 'old' 'stage'; & icacls "$d\gate-admin.ps1" /grant '*S-1-5-32-545:M' *> $null }
+    'is not a folder' = { param($d) [IO.File]::WriteAllText($d, 'a file') }
+    'is not a file' = { param($d) $null = Invoke-Installer $d 'old' 'stage'; [IO.File]::Delete("$d\gate-admin.ps1"); New-Item -ItemType Directory -Path "$d\gate-admin.ps1" | Out-Null }
+    'unexpected: ' = { param($d) $null = Invoke-Installer $d 'old' 'stage'; [IO.File]::WriteAllText("$d\profile.ps1", 'x') }
+    'parent folder' = { param($d) & icacls (Split-Path -Parent $d) /grant '*S-1-5-32-545:(DC)' *> $null }
+    'reparse point' = { param($d) New-Item -ItemType Directory -Path "$d-real" | Out-Null; & cmd /c mklink /J "$d" "$d-real" | Out-Null }
+    'reparse point (symlink, junction or mount point) in path' = { param($d) $null = Invoke-Installer $d 'old' 'stage'; [IO.File]::Delete("$d\gate-admin.ps1"); New-Item -ItemType Directory -Path "$d-real" | Out-Null; & cmd /c mklink /J "$d\gate-admin.ps1" "$d-real" | Out-Null }
+  }
+  $i = 0
+  foreach ($k in $cases.Keys) {
+    $p = Join-Path $work "stage-bad-$((++$i))"; New-Item -ItemType Directory -Path $p | Out-Null
+    & $cases[$k] "$p\s"; $before = & $state $p
+    $r = Invoke-Installer "$p\s" 'new' 'stage'
+    Assert-True ($r.Code -ne 0 -and $r.Text -match [regex]::Escape($k)) "$k exit $($r.Code): $($r.Text)"
+    Assert-True ((& $state $p) -ceq $before) "$k something changed"
+  }
+  Assert-True ($i -eq 9) "$i cases"
+}
+Check "G12: the block in README.md stops on a wrong hash, and with the right hash runs the bytes it checked, from memory" {
+  $readme = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'README.md')) -replace "`r"
+  $m = [regex]::Match($readme, '(?s)<!-- bootstrap -->\n(.*?)<!-- /bootstrap -->')
+  $block = ($m.Groups[1].Value -replace '(?m)^ +', '').Trim()
+  Assert-True ($m.Success -and $block.Contains('<checkout>') -and $block.Contains('<installer sha256>')) "no block"
+  $sha = Get-FileSha256 (Join-Path $PSScriptRoot 'gate-admin.ps1')
+  $was = Test-Path -LiteralPath 'C:\Program Files\multiagents-gate-admin'
+  $try = { param($hash) $f = Join-Path $work "boot-$([guid]::NewGuid().ToString('N')).txt"
+    [IO.File]::WriteAllText($f, $block.Replace('<checkout>\docker\base\config-b', $PSScriptRoot).Replace('<installer sha256>', $hash))
+    # Typed into a window: the block is run as text, not as a script file.
+    $r = Invoke-Bounded "pwsh" @("-NoProfile", "-Command", ". ([scriptblock]::Create([IO.File]::ReadAllText('$f')))") 60; "$($r.ExitCode) $($r.Out)$($r.Err)" }
+  $bad = & $try ('0' * 64); $ok = & $try $sha
+  Assert-True ($bad -match 'not the expected' -and $bad -notmatch 'elevated') "wrong hash: $bad"
+  Assert-True ($ok -match 'Run this in an elevated PowerShell 7') "right hash: it should reach the installer's own refusal: $ok"
+  Assert-True ((Test-Path -LiteralPath 'C:\Program Files\multiagents-gate-admin') -eq $was) "something was created"
+}
 Check "G4: the parent rule accepts today's C:\ProgramData and refuses delete-child for Users" {
   $p = { param($s) , @(Get-ConfigBAclProblems -Sddl $s -Mask $script:GateParentMask -TrustedSids $script:GateParentTrustedSids -IgnoreInheritOnly) }
   $real = Get-ConfigBSddl 'C:\ProgramData'
   $all = @(Get-ConfigBAncestorProblems $script:ConfigBGateRoot)
-  Assert-True ($all.Count -eq 0) "ProgramData and C:\: $($all -join '; ')"
+  $all += @(Get-ConfigBAncestorProblems 'C:\Program Files\multiagents-gate-admin')
+  Assert-True ($all.Count -eq 0) "ProgramData, Program Files and C:\: $($all -join '; ')"
   Assert-True ((& $p "$real(A;;0x40;;;BU)").Count -eq 1) "delete-child was accepted"
 }
 Check "G5: real temp folders made by the current user are refused (plain, and with the entries right but the owner wrong)" {
@@ -149,6 +196,8 @@ $answers = @{
   8 = @{ Status = 200; Body = 'not json' }
   9 = @{ Status = 500; Body = (New-FakeBudgetBody @{ id = 9 }) }
   10 = @{ Status = 200; Body = (New-FakeBudgetBody @{ id = 10 }); DelaySeconds = 6 }
+  13 = @{ Status = 200; Body = (New-FakeBudgetBody @{ id = 13 }).Replace('"id":13', '"id":99,"id":13') }
+  14 = @{ Status = 200; Body = '{"data":[' + ((New-FakeBudgetBody @{ id = 14 } | ConvertFrom-Json).data | ConvertTo-Json -Depth 6 -Compress) + '],"meta":{}}' }
   12 = @{ Status = 302; Body = (New-FakeBudgetBody @{ id = 12 }) }
 }
 $n = 100; $variants = [ordered]@{}
@@ -168,6 +217,10 @@ try {
     Assert-Throws { & $read 99 } 'HTTP 404'; Assert-Throws { & $read 8 } 'not JSON'; Assert-Throws { & $read 9 } 'HTTP 500'; Assert-Throws { & $read 12 } 'HTTP 302'
     Assert-Throws { & $read 10 } 'could not be read'
     Assert-Throws { Read-ConfigBRunBudget -BaseUrl 'http://127.0.0.1:1' -BudgetId 7 -ExperimentId 11 -DelegationId 3 } 'could not be read'
+  }
+  Check "B8: a field given twice, and a list instead of one record, are refused" {
+    Assert-True ($answers[13].Body.Contains('"id":99,"id":13') -and $answers[14].Body.Contains('"data":[{')) "the test bodies are not as intended"
+    Assert-Throws { & $read 13 } 'each field once'; Assert-Throws { & $read 14 } 'each field once'
   }
   Check "B4: every record with one wrong, missing or mistyped number is refused ($($variants.Count) records)" {
     foreach ($id in $variants.Keys) { try { Assert-Throws { & $read $id } 'refused' } catch { throw "$($variants[[object]$id]): $($_.Exception.Message)" } }
@@ -216,6 +269,7 @@ Check "L2: a Study Manager budget needs all three numbers, takes no seconds, and
   Invoke-Refused @("-BudgetSource", "study-manager", "-BudgetId", "7", "-ExperimentId", "11") 'needs -BudgetId, -ExperimentId and -DelegationId'
   Invoke-Refused ($ids + @("-TestOnlyGate", "-GatePath", "$work\g.json", "-BudgetSeconds", "5")) 'BudgetSeconds is not accepted'
   Invoke-Refused ($ids + @("-TestOnlyGate", "-GatePath", "$work\g.json")) 'needs -StudyManagerUrl and -BudgetLedgerDir'
+  Invoke-Refused ($ids + @("-TestOnlyGate", "-GatePath", "$work\g.json", "-BudgetLedgerDir", $work, "-StudyManagerUrl", "http://127.0.0.1:8100")) 'must not use the real Study Manager'
 }
 $img = @("-ImageId", "sha256:$('0' * 64)")
 Check "L4: an operational launch needs an image ID: none, an empty one, a tag and a malformed ID are refused" {

@@ -26,19 +26,25 @@ An operational launch is refused, with nothing created, unless all of these hold
    `pwsh -NoProfile -File docker\base\config-b\acceptance.tests.ps1 -GatePath C:\tmp\gate.json`
    and run `launch.tests.ps1` with that gate. Both must pass. Note the `gate sha256` line of the first.
 2. Do not run `gate-admin.ps1` from the checkout: a normal account can change files there, and the script gets administrator
-   rights. Take its expected sha256 from the approved review of the commit, not from the checkout.
-   (Its line endings are fixed, so the hash is the same everywhere: `git show <commit>:docker/base/config-b/gate-admin.ps1` piped to a sha256 tool.)
-3. Press Win+R, type `pwsh -NoProfile`, and press Ctrl+Shift+Enter (starts it elevated, without your profile). Then:
+   rights. Take its expected sha256 from the approved review of the commit, and the block below from the same commit on GitHub,
+   not from files on this PC. (The script's line endings are fixed, so its hash is the same everywhere.)
+3. Press Win+R, type `pwsh -NoProfile`, and press Ctrl+Shift+Enter (starts it elevated, without your profile). Paste this
+   with the two values filled in. It reads the script once, compares the hash, and runs exactly those bytes from memory:
 
-       md 'C:\Program Files\multiagents-gate-admin' -Force
-       copy <checkout>\docker\base\config-b\gate-admin.ps1 'C:\Program Files\multiagents-gate-admin\'
-       C:\Windows\System32\certutil.exe -hashfile 'C:\Program Files\multiagents-gate-admin\gate-admin.ps1' SHA256
+<!-- bootstrap -->
+       $b = [IO.File]::ReadAllBytes('<checkout>\docker\base\config-b\gate-admin.ps1')
+       $h = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b))
+       if ($h -ine '<installer sha256>') { Write-Host "STOP: $h is not the expected sha256" } else { & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b))) -StageBytes $b }
+<!-- /bootstrap -->
 
-   Go on only if this is the expected value.
+   Before it writes anything it checks `C:\Program Files\multiagents-gate-admin`: no link on the path, no parent folder that a
+   normal account could swap, and, if it exists, a real folder that only administrators can write with nothing in it but an
+   equally protected `gate-admin.ps1`. Anything else is refused with nothing changed. It prints `protected copy` and the hash.
+4. In the same window, run the protected copy:
 
        & 'C:\Program Files\multiagents-gate-admin\gate-admin.ps1' -GateFile C:\tmp\gate.json -Sha256 <gate sha256>
 
-4. It prints `gate installed` and the same gate hash. It checks everything first; anything unexpected that already exists is
+   It prints `gate installed` and the same gate hash. It checks everything first; anything unexpected that already exists is
    refused with nothing changed.
 
 Before the first operational run, a person also has to see the real folder accepted (step 4) and refused after an unsafe change;
@@ -52,11 +58,17 @@ From the copy until the check after the run, `snapshot-lock.ps1` holds every fil
 entries for Everyone on the snapshot folder and the run folder. Rewriting, deleting, renaming and adding fail. The self-check
 (4b) compares the content after the lock is on. `run.json` has `snapshot_files_locked`.
 
-If the container could not be confirmed gone (`teardown_unconfirmed`), or the launcher was stopped, the deny entries stay and
-still refuse all of these. After the container is really gone, remove them before deleting the run folder:
+The deny entries are removed only when docker has confirmed that no container of the run is left. Otherwise (any outcome where
+that could not be confirmed, or the launcher was stopped) they stay, still refuse all of these, and `run.json` has
+`snapshot_deny_kept: true` if it could be written. After the container is really gone, remove them before deleting the run folder:
 
     icacls <run folder> /remove:d *S-1-1-0
     icacls <run folder>\snapshot /remove:d *S-1-1-0
+
+Limit: the entries protect the content of the run folder, not its place. When the launcher and both watchers have all ended and a
+container is still running, the run folder, or a folder above it, can be renamed and another put in its place; the container then
+sees the new one. While a watcher runs, the rename fails. Refusing it always would need deny entries on folders that other runs
+share. This falls under the limit below.
 
 ### What this does not protect against
 

@@ -216,6 +216,7 @@ if ($useStudyManager) {
   if ($boundNames -ccontains 'BudgetSeconds') { throw "-BudgetSeconds is not accepted with a Study Manager budget: the seconds come from the record." }
   if ($BudgetId -le 0 -or $ExperimentId -le 0 -or $DelegationId -le 0) { throw "No budget: a Study Manager budget needs -BudgetId, -ExperimentId and -DelegationId." }
   if ($TestOnlyGate -and -not ($StudyManagerUrl -and $BudgetLedgerDir)) { throw "A test with a Study Manager budget needs -StudyManagerUrl and -BudgetLedgerDir (never the real ones)." }
+  if ($TestOnlyGate -and $StudyManagerUrl -match ':0*8100/?\s*\z') { throw "A test must not use the real Study Manager (port 8100): its budgets are for operational runs." }
 } else {
   if ($BudgetSeconds -le 0) { throw "No budget: config B refuses to run without a positive budget (design §1.1, 6c)." }
   if ($BudgetId -or $ExperimentId -or $DelegationId -or $StudyManagerUrl -or $BudgetLedgerDir) { throw "A stopgap-test budget takes only -BudgetSeconds." }
@@ -277,7 +278,7 @@ $script:Record = [ordered]@{
   image_ref = $image; image_id = $null; python_version = $null
   level = 2; config = "B"; started_utc = (Get-ConfigBNowUtc).ToString("o"); outcome = $null
   run_label = $null; container_id = $null; unverified_container_ids = @(); cleanup = $null; steps = @()
-  snapshot_files_locked = $null
+  snapshot_files_locked = $null; snapshot_deny_kept = $null
 }
 $null = Write-RunRecord
 if (-not $script:RecordWritten) { exit 1 }
@@ -292,6 +293,7 @@ $watcherDied = $false
 $workloadCode = $null
 $abandoned = $false
 $lock = $null           # the snapshot lock, held until the check after the run
+$containerAbsent = $true   # false from the docker run request until docker has confirmed that no container of this run is left
 
 function Test-WatchersAlive { return ($null -ne $wd) -and ($null -ne $ow) -and (-not $wd.HasExited) -and (-not $ow.HasExited) }
 
@@ -316,6 +318,7 @@ try {
   # The label is on disk before the container can exist: it finds the container even if docker run never answers.
   $script:Record.run_label = "multiagents.config-b.run=$guid"
   if (-not (Write-RunRecord)) { $script:Record.outcome = "run_record_failed"; throw "run record not written; no container was requested" }
+  $containerAbsent = $false
   $run = Invoke-BoundedDocker $runArgs $RunTimeoutSeconds
   $reported = @($run.Out.Trim() -split '\r?\n')[-1].Trim()
   $script:Record.steps += "docker run $(Get-ExitText $run) $(if ($run.ExitCode -ne 0) { $run.Err.Trim() })".Trim()
@@ -333,6 +336,8 @@ try {
     if ($verified.Count -eq 0 -and ($run.TimedOut -or $script:Record.unverified_container_ids.Count -gt 0)) {
       $script:Record.cleanup = "unknown: no container could be verified, so none was removed; look for the run label"
     }
+    # docker run answered with a failure and the lookup answered with an empty list: nothing was created.
+    if ($null -ne $run.ExitCode -and $run.ExitCode -ne 0 -and $verified.Count -eq 0 -and $script:Record.unverified_container_ids.Count -eq 0) { $containerAbsent = $true }
   }
   if ($run.ExitCode -ne 0 -or $verified.Count -eq 0 -or $verified.Count -gt 1) {
     if ($verified.Count -eq 1) {
@@ -345,6 +350,7 @@ try {
       if (-not $t.gone) {
         $script:Record.outcome = "teardown_unconfirmed"; throw "partial container could not be removed"
       }
+      $containerAbsent = $script:Record.unverified_container_ids.Count -eq 0
     }
     if (-not $script:Record.outcome) {
       # A docker run that never answered may still have created a container: without a confirmed removal that stays unknown.
@@ -481,9 +487,10 @@ try {
     $script:Record.steps += "snapshot after run $(Get-ExitText $after)"
   }
   if ($lock) {
-    # Held through the check above. If the container may still run, the deny entries stay: they alone refuse every change.
-    $mayRun = ($script:Record.outcome -ceq 'teardown_unconfirmed') -or ($owned -and -not ($teardown -and $teardown.gone))
-    try { Unlock-ConfigBSnapshot $lock -KeepDeny:$mayRun } catch { $script:Record.steps += "snapshot unlock: $($_.Exception.Message)" }
+    # Held through the check above. The deny entries are removed only when no container of this run is left for certain.
+    if ($owned -and $teardown -and $teardown.gone -and $script:Record.unverified_container_ids.Count -eq 0) { $containerAbsent = $true }
+    $script:Record.snapshot_deny_kept = -not $containerAbsent
+    try { Unlock-ConfigBSnapshot $lock -KeepDeny:(-not $containerAbsent) } catch { $script:Record.steps += "snapshot unlock: $($_.Exception.Message)" }
   }
   if ($owned -and -not ($teardown -and $teardown.gone)) { $script:Record.outcome = "teardown_unconfirmed" }
   elseif (-not $script:Record.outcome) {
