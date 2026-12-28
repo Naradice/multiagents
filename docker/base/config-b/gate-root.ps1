@@ -5,6 +5,8 @@
 # The one approved place. Fixed here on purpose: no parameter and no environment variable can name another one.
 $script:ConfigBGateRoot = 'C:\ProgramData\multiagents-config-b'
 $script:ConfigBGateFileName = 'gate.json'
+# The used budget numbers, one place for every account on this PC: users can create an entry, but not change or delete one.
+$script:ConfigBClaimDir = 'C:\ProgramData\multiagents-config-b\budget-claims'
 
 # Only these may own or write the gate: SYSTEM and Administrators. (TrustedInstaller may also own the parent folder.)
 $script:GateTrustedSids = @('S-1-5-18', 'S-1-5-32-544')
@@ -45,6 +47,15 @@ function Get-ConfigBSddl([string]$Path) {
   return $sec.GetSecurityDescriptorSddlForm($sections)
 }
 
+# The folders above Path, up to the drive root: nobody else may rename, delete or take over what is in them.
+function Get-ConfigBAncestorProblems([string]$Path) {
+  $p = [System.IO.Path]::GetDirectoryName($Path)
+  while ($p) {
+    foreach ($x in @(Get-ConfigBAclProblems -Sddl (Get-ConfigBSddl $p) -Mask $script:GateParentMask -TrustedSids $script:GateParentTrustedSids -IgnoreInheritOnly)) { "parent folder ${p}: $x" }
+    $p = [System.IO.Path]::GetDirectoryName($p)
+  }
+}
+
 # Throws unless Root is a real folder holding the gate file and only administrators can change the folder, the file, or
 # (by renaming) the folder's place in its parent. The launcher calls it with the fixed root only; tests use temp folders.
 function Assert-ConfigBGateRoot([string]$Root) {
@@ -54,9 +65,30 @@ function Assert-ConfigBGateRoot([string]$Root) {
   if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Gate folder refused: no $($script:ConfigBGateFileName) in '$Root'." }
   $problems = @(Get-ConfigBAclProblems -Sddl (Get-ConfigBSddl $Root) -Mask $script:GateWriteMask -TrustedSids $script:GateTrustedSids -RequireProtected | ForEach-Object { "folder: $_" })
   $problems += @(Get-ConfigBAclProblems -Sddl (Get-ConfigBSddl $file) -Mask $script:GateWriteMask -TrustedSids $script:GateTrustedSids | ForEach-Object { "file: $_" })
-  $problems += @(Get-ConfigBAclProblems -Sddl (Get-ConfigBSddl (Split-Path -Parent $Root)) -Mask $script:GateParentMask -TrustedSids $script:GateParentTrustedSids -IgnoreInheritOnly |
-    ForEach-Object { "parent folder: $_" })
+  $problems += @(Get-ConfigBAncestorProblems $Root)
   if ($problems.Count -gt 0) { throw "Gate folder refused: '$Root': $($problems -join '; ')" }
+}
+
+# Every reason why the claim folder's permissions (SDDL) are not "create once, never change". Pure.
+function Get-ConfigBClaimDirProblems([string]$Sddl) {
+  # On the folder itself, others may add files (0x2) and nothing else that writes.
+  Get-ConfigBAclProblems -Sddl $Sddl -Mask ($script:GateWriteMask -band -bnot 0x2) -TrustedSids $script:GateTrustedSids -RequireProtected
+  # What a new entry inherits must not write at all, and the creator must not keep the owner's right to change permissions.
+  $ownerLimited = $false
+  $dacl = [System.Security.AccessControl.RawSecurityDescriptor]::new($Sddl).DiscretionaryAcl
+  foreach ($ace in @($dacl | Where-Object { $_ -is [System.Security.AccessControl.CommonAce] })) {
+    if (-not ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::ObjectInherit) -or $ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessAllowed) { continue }
+    if ($ace.SecurityIdentifier.Value -ceq 'S-1-3-4') { $ownerLimited = $true }
+    if ($script:GateTrustedSids -cnotcontains $ace.SecurityIdentifier.Value -and ($ace.AccessMask -band 0x2)) { "$($ace.SecurityIdentifier.Value) may write existing entries" }
+  }
+  if (-not $ownerLimited) { "an entry's creator could change its permissions (no OWNER RIGHTS entry)" }
+}
+
+function Assert-ConfigBClaimDir([string]$Dir) {
+  if (-not (Test-Path -LiteralPath $Dir -PathType Container)) { throw "Budget claim folder refused: '$Dir' does not exist. A person creates it with gate-admin.ps1 (elevated)." }
+  Assert-NoReparseChain $Dir
+  $problems = @(Get-ConfigBClaimDirProblems (Get-ConfigBSddl $Dir)) + @(Get-ConfigBAncestorProblems $Dir)
+  if ($problems.Count -gt 0) { throw "Budget claim folder refused: '$Dir': $($problems -join '; ')" }
 }
 
 # An elevated process could write the gate it is about to trust.

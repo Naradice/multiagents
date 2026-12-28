@@ -10,36 +10,57 @@ runner is unchanged and no job uses config B. Operational use is described in th
 | switch | `-TestOnlyGate` | none |
 | gate | `-GatePath <file>` | `C:\ProgramData\multiagents-config-b\gate.json`, fixed in `gate-root.ps1`; `-GatePath` is refused |
 | budget | `-BudgetSource stopgap-test -BudgetSeconds <n>`, or `study-manager` with `-StudyManagerUrl` and `-BudgetLedgerDir` | `-BudgetSource study-manager -BudgetId -ExperimentId -DelegationId` only; Study Manager at `http://127.0.0.1:8100` |
+| image | `-ImageId`, or `sandbox-base:local` without it | `-ImageId sha256:<64 hex>` required |
 | `run.json` | `gate_provenance: test-only` | `gate_provenance: operational` |
 
 An operational launch is refused, with nothing created, unless all of these hold:
 
-- The gate folder and `gate.json` are owned by Administrators or SYSTEM, only those two can write them, the folder's inheritance is cut, nobody else can rename or delete it through `C:\ProgramData`, and no part of the path is a link. The launcher is not elevated.
+- The gate folder and `gate.json` are owned by Administrators or SYSTEM, only those two can write them, and the folder's inheritance is cut. No other account can rename, delete or take over anything on the way, up to `C:\`, and no part of the path is a link. The launcher is not elevated.
 - The gate holds the hash of every launch script (`$ConfigBGatedScripts` in `lib.ps1`), and the list is exactly that one.
 - Study Manager answers `GET /api/v1/runner/run-budgets/<id>` with that id, that experiment (`node_id`), that delegation, the 10 GB output cap, and a whole number of seconds. The seconds go to the watchdog.
-- The budget number was not used before. Study Manager does not record use, so the launcher does: one file per number in `%LOCALAPPDATA%\multiagents-config-b\budget-claims`, created just before the container. A claim is never returned, also when the run fails. If two launches race, the second stops with `budget_not_claimed`. Do not delete this folder.
+- The budget number was not used before. Study Manager does not record use, so the launcher does: one file per number in `C:\ProgramData\multiagents-config-b\budget-claims`, created just before the container. There is one folder for all Windows accounts on the PC. Any user can create an entry; only administrators can change or delete one. The launcher checks these permissions. A claim is never returned, also when the run fails. If two launches race, the second stops with `budget_not_claimed` (its run folder stays, no container is created).
 
 ### Installing the gate (a person, elevated; again after any change to a launch script)
 
 1. As the normal user, in the checkout that will run the jobs (the hashes are of the files as checked out, line endings included):
    `pwsh -NoProfile -File docker\base\config-b\acceptance.tests.ps1 -GatePath C:\tmp\gate.json`
    and run `launch.tests.ps1` with that gate. Both must pass. Note the `gate sha256` line of the first.
-2. Read `gate-admin.ps1`. Then open PowerShell 7 with "Run as administrator" and run:
-   `pwsh -NoProfile -File <checkout>\docker\base\config-b\gate-admin.ps1 -GateFile C:\tmp\gate.json -Sha256 <that hash>`
-3. It prints `gate installed` and the same hash. An existing folder with other permissions is refused, not repaired.
+2. Do not run `gate-admin.ps1` from the checkout: a normal account can change files there, and the script gets administrator
+   rights. Take its expected sha256 from the approved review of the commit, not from the checkout.
+   (Its line endings are fixed, so the hash is the same everywhere: `git show <commit>:docker/base/config-b/gate-admin.ps1` piped to a sha256 tool.)
+3. Press Win+R, type `pwsh -NoProfile`, and press Ctrl+Shift+Enter (starts it elevated, without your profile). Then:
 
-To undo: delete the folder, elevated. Operational launches are then refused.
+       md 'C:\Program Files\multiagents-gate-admin' -Force
+       copy <checkout>\docker\base\config-b\gate-admin.ps1 'C:\Program Files\multiagents-gate-admin\'
+       C:\Windows\System32\certutil.exe -hashfile 'C:\Program Files\multiagents-gate-admin\gate-admin.ps1' SHA256
+
+   Go on only if this is the expected value.
+
+       & 'C:\Program Files\multiagents-gate-admin\gate-admin.ps1' -GateFile C:\tmp\gate.json -Sha256 <gate sha256>
+
+4. It prints `gate installed` and the same gate hash. It checks everything first; anything unexpected that already exists is
+   refused with nothing changed.
+
+Before the first operational run, a person also has to see the real folder accepted (step 4) and refused after an unsafe change;
+no test here runs elevated.
+
+To undo: delete the folder, elevated. Operational launches are then refused. Keep `budget-claims` if Study Manager keeps its budgets.
 
 ### The snapshot during a run
 
-From the copy until the check after the run, `snapshot-lock.ps1` holds every file open (reads shared only) and puts a deny
-entry for Everyone on the folder. Rewriting, deleting, renaming and adding fail. The self-check (4b) compares the content
-after the lock is on. `run.json` has `snapshot_files_locked`.
+From the copy until the check after the run, `snapshot-lock.ps1` holds every file open (reads shared only) and puts deny
+entries for Everyone on the snapshot folder and the run folder. Rewriting, deleting, renaming and adding fail. The self-check
+(4b) compares the content after the lock is on. `run.json` has `snapshot_files_locked`.
+
+If the container could not be confirmed gone (`teardown_unconfirmed`), or the launcher was stopped, the deny entries stay and
+still refuse all of these. After the container is really gone, remove them before deleting the run folder:
+
+    icacls <run folder> /remove:d *S-1-1-0
+    icacls <run folder>\snapshot /remove:d *S-1-1-0
 
 ### What this does not protect against
 
-A program running as the same Windows account can edit the launcher, remove the deny entry, stop the launcher, delete budget
-claims or use Docker directly. These controls stop mistakes and mix-ups, not that. (Accepted by the owner, 2026-12-28.)
+A program running as the same Windows account can edit the launcher, remove the deny entries, or use Docker directly. These controls stop mistakes and mix-ups, not that. (Accepted by the owner, 2026-12-28.)
 
 ## Files
 
@@ -57,7 +78,7 @@ claims or use Docker directly. These controls stop mistakes and mix-ups, not tha
 | `operational.tests.ps1`, `fake-sm.ps1` | tests of the four files above and of `launch.ps1`'s refusals, no Docker; the fake Study Manager they use |
 | `process.ps1` | launcher helpers: Windows argument quoting for `Start-Process`, and child processes and docker calls with a time limit (a timeout is unknown, never "stopped"). Hashed by the gate; the watchers do not use it |
 | `workload-exec.ps1` | runs the workload's `docker exec` in its own process, so the launcher can bound and kill it |
-| `image/`, `build-image.ps1` | the config B image for MDE's verification code: `python:3.13-slim-trixie` pinned by digest, MDE's four packages installed with `--require-hashes` into the system site-packages, `curl` for the probe, user `agent`, no coding-agent CLI. `build-image.ps1` prints the image ID; `launch.ps1 -ImageId <id>` runs it. Without `-ImageId` the image is `sandbox-base:local` as before. `run.json` records `image_ref`; with `-ImageId` also `image_id` and `python_version` (asked inside the container before the workload), and a run without them does not start the workload. Without `-ImageId` both are `null` and no extra docker call is made |
+| `image/`, `build-image.ps1` | the config B image for MDE's verification code: `python:3.13-slim-trixie` pinned by digest, MDE's four packages installed with `--require-hashes` into the system site-packages, `curl` for the probe, user `agent`, no coding-agent CLI. `build-image.ps1` prints the image ID; `launch.ps1 -ImageId <id>` runs it. An operational launch requires it. In a test without it the image is `sandbox-base:local`. `run.json` records `image_ref`; with `-ImageId` also `image_id` and `python_version` (asked inside the container before the workload), and a run without them does not start the workload. Without `-ImageId` both are `null` and no extra docker call is made |
 | `mde-acceptance.ps1`, `mde-acceptance.py` | MDE's acceptance on one image ID (below) |
 | `launch.tests.ps1` | the launcher tests (Docker needed), one check per hole and review item. Fault injection uses a `docker` shim on PATH for the launcher only, changing one thing and only for the workload's own exec: `rm-fail` (teardown), `run-fail` (partial create), `exec-tamper`, `exec-unlock-add` (host-side snapshot changes), `exec-readonly` (run record cannot be written), `hang-*` (docker calls that never answer). Skipped checks are counted separately from passed ones. `-Group` runs one independent part; groups can run at the same time. Also: a watcher killed during the workload, a foreign container with the same name, a junction gate path, a junction snapshot path |
 | `snapshot.tests.ps1` | 4b tests, no Docker: accepts the exact snapshot, rejects each kind of bad snapshot and bad approved tree, checks the checker's exit codes and that it writes nothing |
@@ -183,7 +204,7 @@ holds the typed inputs. No other code is run.
 - Egress allowlist.
 - Snapshot builder (not written; the check does not need it). The check (4b) is implemented, but the self-check fails 4b unless the approved commit, repo and folder are passed in. Fetching them from the approval record is part of the wiring (design §6.3, open). Symlink-in-snapshot rejection is tested only via a junction here (this host cannot create file symlinks without admin rights).
 - The watchers' retry on a docker error is covered by the classifier test (E3) and by code review, not by a live docker-failure test.
-- Wiring into a runner: `launch.ps1` calls the gate and the self-check . The production `run.ps1` is still not wired.
+- Wiring into a runner: `launch.ps1` calls the gate and the self-check. The production `run.ps1` is still not wired.
 - Docker calls of the launcher are bounded: 30 s each, `docker run` 120 s, one teardown 120 s in total (each call gets only what is left), and the snapshot and self-check steps 1800 s each. The launcher's own deadline also limits the watcher start and the self-check, and is checked before the workload starts and when it ends (`launcher_deadline`). If the daemon does not answer, the outcome is `teardown_unconfirmed` and the container may still be running: find it with `container_id` or `run_label` in `run.json`. The launcher does not try to recover the daemon.
 - The watchers' own docker calls (`lib.ps1`, hashed by the gate) are not bounded. A watcher stuck in one cannot act; the launcher's own deadline covers that while the launcher runs.
 - Deadline start: the watchdog's deadline counts from the container's own start time (`docker inspect` StartedAt, passed as `-StartedAt`), which is the design §1.2 origin. An earlier version counted from the watchdog's start, which is later and therefore looser; that is removed.

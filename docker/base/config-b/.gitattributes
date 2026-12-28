@@ -1,0 +1,2 @@
+# A person compares this file's sha256 before running it elevated: the same bytes in every checkout.
+gate-admin.ps1 text eol=lf

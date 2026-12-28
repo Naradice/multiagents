@@ -1,24 +1,25 @@
 # Config B: keeps the snapshot unchanged on the host while a run uses it (T-120 item 5).
 # Dot-source after snapshot.ps1. Two controls together:
-#   1. a deny entry for Everyone on the snapshot folder, inherited: no file or folder can be added, no file opened for writing;
+#   1. deny entries for Everyone: on the snapshot folder, inherited, against adding, writing and deleting (so also renaming);
+#      on its parent (the run folder, not inherited) against deleting children, or the snapshot folder itself could be renamed.
+#      They need no running process: they hold also when the launcher is gone;
 #   2. every file held open for reading, sharing reads only: no write, delete or rename while the handle lives. A folder that
 #      holds an open file cannot be renamed or deleted either (git has no empty folders, so that is every folder).
 # Limit: the same Windows account can remove the entry, or end the launcher. Then the run does not end as "ok", or the check
 # after the run finds the change; a change that is undone before that check is not seen.
 
-$script:SnapshotDenyRights = [System.Security.AccessControl.FileSystemRights]'CreateFiles, CreateDirectories'
-
-function New-SnapshotDenyRule {
-  return [System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-1-0'),
-    $script:SnapshotDenyRights, [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit',
+function Set-FolderDeny([string]$FullPath, [string]$Rights, [string]$Inherit, [bool]$On) {
+  $rule = [System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new('S-1-1-0'),
+    [System.Security.AccessControl.FileSystemRights]$Rights, [System.Security.AccessControl.InheritanceFlags]$Inherit,
     [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Deny)
-}
-
-function Set-SnapshotDeny([string]$FullPath, [bool]$On) {
   $dir = [System.IO.DirectoryInfo]::new($FullPath)
   $sec = [System.IO.FileSystemAclExtensions]::GetAccessControl($dir, [System.Security.AccessControl.AccessControlSections]::Access)
-  if ($On) { $sec.AddAccessRule((New-SnapshotDenyRule)) } else { $sec.RemoveAccessRuleSpecific((New-SnapshotDenyRule)) }
+  if ($On) { $sec.AddAccessRule($rule) } else { $sec.RemoveAccessRuleSpecific($rule) }
   [System.IO.FileSystemAclExtensions]::SetAccessControl($dir, $sec)
+}
+function Set-SnapshotDeny([string]$FullPath, [bool]$On) {
+  Set-FolderDeny $FullPath 'CreateFiles, CreateDirectories, Delete, DeleteSubdirectoriesAndFiles' 'ContainerInherit, ObjectInherit' $On
+  Set-FolderDeny ([System.IO.Path]::GetDirectoryName($FullPath)) 'DeleteSubdirectoriesAndFiles' 'None' $On
 }
 
 # Locks the folder and returns the lock, or throws with nothing held. The caller must check the content AFTER this
@@ -48,7 +49,7 @@ function Lock-ConfigBSnapshot([string]$SnapshotDir) {
   }
 }
 
-# -KeepDeny leaves the deny entry in place (used when the container may still be running).
+# -KeepDeny leaves the deny entries in place (the container may still be running). Removing them later: README.
 function Unlock-ConfigBSnapshot($Lock, [switch]$KeepDeny) {
   foreach ($h in $Lock.Handles) { $h.Dispose() }
   if (-not $KeepDeny) { Set-SnapshotDeny $Lock.Root $false }

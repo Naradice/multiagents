@@ -43,10 +43,84 @@ Check "G3: owner = current user, inheritance not cut, no owner, no access list, 
   Assert-True ("$(Get-FolderProblems 'O:BAG:BA')" -match 'no access list') "no DACL"
   Assert-True ("$(Get-FolderProblems "$good(XA;;0x1;;;BU;(@USER.x==1))")" -match 'unknown kind') "conditional entry"
 }
+$goodClaims = 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200ab;;;BU)(A;OIIO;0x120089;;;BU)(A;OIIO;0x120089;;;OW)'
+Check "G7: the claim folder rule accepts exactly create-once permissions" {
+  Assert-True ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'gate-admin.ps1')).Contains("'$goodClaims'")) "gate-admin.ps1 uses other permissions"
+  Assert-True (@(Get-ConfigBClaimDirProblems $goodClaims).Count -eq 0) "good: $(@(Get-ConfigBClaimDirProblems $goodClaims) -join '; ')"
+  foreach ($bad in $good, $goodClaims.Replace('(A;OIIO;0x120089;;;OW)', ''), "$goodClaims(A;OIIO;0x2;;;BU)", "$goodClaims(A;OIIO;0x40000;;;OW)", "$goodClaims(A;;0x40;;;BU)",
+      "$goodClaims(A;;0x10000;;;BU)", "$goodClaims(A;;0x40000;;;WD)", "$goodClaims(A;OICI;FA;;;$me)", $goodClaims.Replace('O:BA', "O:$me"), $goodClaims.Replace('D:P', 'D:')) {
+    Assert-True (@(Get-ConfigBClaimDirProblems $bad).Count -gt 0) "accepted: $bad"
+  }
+}
+Check "G8: gate-admin.ps1 loads nothing from its folder, and its copied rules are identical to the launcher's" {
+  $parse = { param($f) [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot $f), [ref]$null, [ref]$null) }
+  $isFn = { param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }
+  $admin = & $parse 'gate-admin.ps1'
+  Assert-True (@($admin.FindAll({ param($a) $a -is [System.Management.Automation.Language.CommandAst] -and ("$($a.InvocationOperator)" -ne 'Unknown') }, $true)).Count -eq 0) "it dot-sources or calls something by path"
+  $src = @{}; foreach ($f in 'gate-root.ps1', 'snapshot.ps1') { foreach ($x in (& $parse $f).FindAll($isFn, $false)) { $src[$x.Name] = $x.Extent.Text -replace "`r" } }
+  $own = @('New-AdminFolder', 'Install-ConfigBGate', 'Get-Hash'); $n = 0
+  foreach ($x in $admin.FindAll($isFn, $false)) { if ($own -cnotcontains $x.Name) { $n++; Assert-True ($src[$x.Name] -ceq ($x.Extent.Text -replace "`r")) "$($x.Name) differs" } }
+  $vars = { param($f) @(Get-Content -LiteralPath (Join-Path $PSScriptRoot $f) | Where-Object { $_ -match '^\$script:(ConfigB|Gate(Trusted|Parent|Write))' }) -join "`n" }
+  Assert-True ($n -eq 9 -and (& $vars 'gate-admin.ps1') -ceq (& $vars 'gate-root.ps1')) "$n functions compared; the constants must be equal"
+}
+# The installer's own steps, for real, on temp folders: its functions are loaded with this account added to the trusted ones.
+$adminFns = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'gate-admin.ps1'), [ref]$null, [ref]$null).FindAll({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false) |
+  Where-Object { $_.Name -cin 'New-AdminFolder', 'Install-ConfigBGate' } | ForEach-Object { $_.Extent.Text }
+$installer = Join-Path $work 'installer.ps1'
+[IO.File]::WriteAllText($installer, (@('param($Root, $Claims, $Text)', '$ErrorActionPreference = "Stop"') + @('snapshot', 'gate-root' | ForEach-Object { ". '$(Join-Path $PSScriptRoot "$_.ps1")'" }) + @(
+  "`$script:GateTrustedSids += '$me'; `$script:GateParentTrustedSids += '$me'",
+  # The user's Temp folder may name other local accounts (S-1-5-21-...): accepted here as parents only. Groups such as Users are not.
+  "`$script:GateParentTrustedSids += @($((@([Security.AccessControl.RawSecurityDescriptor]::new((Get-ConfigBSddl $work)).DiscretionaryAcl | ForEach-Object { $_.SecurityIdentifier.Value } | Where-Object { $_ -like 'S-1-5-21-*' } | Sort-Object -Unique) | ForEach-Object { "'$_'" }) -join ', '))",
+  "`$script:GateFolderSddl = '$($good.Replace('O:BA', "O:$me").Replace('(A;OICI;FA;;;BA)', "(A;OICI;FA;;;BA)(A;OICI;FA;;;$me)"))'",
+  "`$script:ClaimFolderSddl = '$($goodClaims.Replace('O:BA', "O:$me"))'") + $adminFns +
+  @("Install-ConfigBGate -Bytes ([Text.Encoding]::UTF8.GetBytes(`$Text)) -Root `$Root -ClaimDir `$Claims -OwnerSid '$me'")) -join "`n")
+function Invoke-Installer([string]$Root, [string]$Text) {
+  $r = Invoke-Bounded "pwsh" @("-NoProfile", "-File", $installer, $Root, "$Root\budget-claims", $Text) 60
+  return [pscustomobject]@{ Code = $r.ExitCode; Text = "$($r.Out)$($r.Err)" -replace '\e\[[0-9;]*m', '' -replace '\s*\r?\n\s*\|?\s*', ' ' }
+}
+Check "G9: the install steps create, then replace in one step; claims can be made once and not changed, deleted or re-permitted" {
+  $d = Join-Path $work "inst"
+  $r = Invoke-Installer $d 'one'; Assert-True ($r.Code -eq 0 -and [IO.File]::ReadAllText("$d\gate.json") -ceq 'one') "first: $($r.Text)"
+  $r = Invoke-Installer $d 'two'; Assert-True ($r.Code -eq 0 -and [IO.File]::ReadAllText("$d\gate.json") -ceq 'two') "second: $($r.Text)"
+  Assert-True (@(Get-ChildItem -LiteralPath $d -Force).Count -eq 2) "left over: $((Get-ChildItem -LiteralPath $d -Force).Name -join ', ')"
+  $c = "$d\budget-claims"; $f = Get-ConfigBClaimPath $c 7
+  try {
+    New-ConfigBBudgetClaim $c 7 @{ a = 1 }
+    Assert-Throws { New-ConfigBBudgetClaim $c 7 @{ a = 2 } } 'already used'
+    Assert-Throws { [IO.File]::Delete($f) } 'denied'
+    Assert-Throws { [IO.File]::WriteAllText($f, 'x') } 'denied'
+    Assert-Throws { [IO.File]::Move($f, "$f.x") } 'denied'
+    & icacls $f /grant "*${me}:F" *> $null; Assert-True ($LASTEXITCODE -ne 0) "the creator could change the entry's permissions"
+    Assert-True ([IO.File]::ReadAllText($f) -match '"a": 1') "content"
+  } finally { & icacls $c /grant "*${me}:(OI)(CI)F" *> $null }   # this account owns the test folder; needed to delete it
+}
+Check "G10: an unsafe existing folder, file, claim folder, link or parent is refused with nothing changed" {
+  $state = { param($d) (@(Get-ChildItem -LiteralPath $d -Recurse -Force | ForEach-Object { "$($_.FullName)|$(Get-ConfigBSddl $_.FullName)|$(if (-not $_.PSIsContainer) { [IO.File]::ReadAllText($_.FullName) })" }) + (Get-ConfigBSddl $d)) -join "`n" }
+  $cases = [ordered]@{
+    'folder:' = { param($d) New-Item -ItemType Directory -Path $d | Out-Null }
+    'file:' = { param($d) $null = Invoke-Installer $d 'old'; & icacls "$d\gate.json" /grant '*S-1-5-32-545:M' *> $null }
+    'is not a file' = { param($d) $null = Invoke-Installer $d 'old'; [IO.File]::Delete("$d\gate.json"); New-Item -ItemType Directory -Path "$d\gate.json" | Out-Null }
+    'budget-claims:' = { param($d) $null = Invoke-Installer $d 'old'; & icacls "$d\budget-claims" /grant '*S-1-5-32-545:(DC)' *> $null }
+    'parent folder' = { param($d) New-Item -ItemType Directory -Path (Split-Path -Parent $d) -Force | Out-Null; & icacls (Split-Path -Parent $d) /grant '*S-1-5-32-545:(DC)' *> $null }
+  }
+  $i = 0
+  foreach ($k in $cases.Keys) {
+    $p = Join-Path $work "bad-$((++$i))"; New-Item -ItemType Directory -Path $p | Out-Null; $d = "$p\g"
+    & $cases[$k] $d; $before = & $state $p
+    $r = Invoke-Installer $d 'new'
+    Assert-True ($r.Code -ne 0 -and $r.Text -match 'nothing was changed' -and $r.Text -match [regex]::Escape($k)) "$k exit $($r.Code): $($r.Text)"
+    Assert-True ((& $state $p) -ceq $before) "$k something changed"
+  }
+  $t = Join-Path $work 'link-target'; New-Item -ItemType Directory -Path $t | Out-Null
+  & cmd /c mklink /J "$work\link-root" "$t" | Out-Null
+  $r = Invoke-Installer "$work\link-root" 'new'
+  Assert-True ($r.Code -ne 0 -and $r.Text -match 'reparse point' -and @(Get-ChildItem -LiteralPath $t -Force).Count -eq 0) "link: $($r.Text)"
+}
 Check "G4: the parent rule accepts today's C:\ProgramData and refuses delete-child for Users" {
   $p = { param($s) , @(Get-ConfigBAclProblems -Sddl $s -Mask $script:GateParentMask -TrustedSids $script:GateParentTrustedSids -IgnoreInheritOnly) }
   $real = Get-ConfigBSddl 'C:\ProgramData'
-  Assert-True ((& $p $real).Count -eq 0) "ProgramData: $((& $p $real) -join '; ')"
+  $all = @(Get-ConfigBAncestorProblems $script:ConfigBGateRoot)
+  Assert-True ($all.Count -eq 0) "ProgramData and C:\: $($all -join '; ')"
   Assert-True ((& $p "$real(A;;0x40;;;BU)").Count -eq 1) "delete-child was accepted"
 }
 Check "G5: real temp folders made by the current user are refused (plain, and with the entries right but the owner wrong)" {
@@ -104,6 +178,12 @@ Check "B5: an address other than loopback is refused" {
     Assert-Throws { Read-ConfigBRunBudget -BaseUrl $u -BudgetId 7 -ExperimentId 11 -DelegationId 3 } 'must be http'
   }
 }
+Check "B7: the claim folder is the same for every account: a fixed path, usable by the Users group" {
+  Assert-True ((Get-ConfigBBudgetLedgerDir) -ceq 'C:\ProgramData\multiagents-config-b\budget-claims') "$(Get-ConfigBBudgetLedgerDir)"
+  Assert-True ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'budget.ps1')) -notmatch '\$env:|GetFolderPath') "it depends on the account"
+  Assert-Throws { Assert-ConfigBClaimDir (Join-Path $work 'no-claims') } 'does not exist'
+  Assert-Throws { Assert-ConfigBClaimDir $work } 'refused.*inheritance is not cut'
+}
 Check "B6: a budget number can be claimed once; of 8 at the same time exactly one succeeds; an unusable folder is refused" {
   $l = Join-Path $work "claims"
   New-ConfigBBudgetClaim $l 7 @{ a = 1 }
@@ -137,8 +217,13 @@ Check "L2: a Study Manager budget needs all three numbers, takes no seconds, and
   Invoke-Refused ($ids + @("-TestOnlyGate", "-GatePath", "$work\g.json", "-BudgetSeconds", "5")) 'BudgetSeconds is not accepted'
   Invoke-Refused ($ids + @("-TestOnlyGate", "-GatePath", "$work\g.json")) 'needs -StudyManagerUrl and -BudgetLedgerDir'
 }
+$img = @("-ImageId", "sha256:$('0' * 64)")
+Check "L4: an operational launch needs an image ID: none, an empty one, a tag and a malformed ID are refused" {
+  Invoke-Refused $ids 'operational run needs -ImageId'
+  foreach ($v in '', 'sandbox-base:local', "sha256:$('A' * 64)", ('0' * 64)) { Invoke-Refused ($ids + @("-ImageId", $v)) "ImageId must be 'sha256:'" }
+}
 if (Test-Path -LiteralPath $script:ConfigBGateRoot) { Write-Host "SKIP L3: the real gate folder exists on this PC; not launched against it" }
-else { Check "L3: an operational launch without the gate folder is refused" { Invoke-Refused $ids 'Gate folder refused.*does not exist' } }
+else { Check "L3: an operational launch without the gate folder is refused" { Invoke-Refused ($ids + $img) 'Gate folder refused.*does not exist' } }
 
 # ── Item 5: the snapshot lock ──
 function New-Snap([string]$Tag) {
@@ -176,15 +261,22 @@ function Get-Attempts([string]$S) {
   }
 }
 Check "S1: while locked, every rewrite, delete, rename and add fails and the content is unchanged; reading works" {
-  $s = New-Snap "locked"; $before = Get-Listing $s
+  $s = New-Snap "locked"; $before = Get-Listing $s; $parentAcl = Get-ConfigBSddl $work
   $lock = Lock-ConfigBSnapshot $s
   try {
-    Assert-True ($lock.Handles.Count -eq 3) "held $($lock.Handles.Count) of 3"
+    $files = @(Get-ChildItem -LiteralPath $s -Recurse -File -Force | ForEach-Object { "\\?\$($_.FullName)" } | Sort-Object)
+    Assert-True ($files.Count -eq 3 -and (@($lock.Handles | ForEach-Object Name | Sort-Object) -join '|') -ceq ($files -join '|')) "held: $($lock.Handles.Name -join ', ')"
+    foreach ($e in @(Get-Item -LiteralPath $s) + @(Get-ChildItem -LiteralPath $s -Recurse -Force)) {
+      $sd = [Security.AccessControl.RawSecurityDescriptor]::new((Get-ConfigBSddl $e.FullName))
+      $deny = @($sd.DiscretionaryAcl | Where-Object { "$($_.AceQualifier)" -eq 'AccessDenied' -and $_.SecurityIdentifier.Value -ceq 'S-1-1-0' -and ($_.AccessMask -band 0x10046) -eq 0x10046 })
+      Assert-True ($deny.Count -eq 1) "no deny entry on $($e.FullName)"
+    }
     $a = Get-Attempts $s
     $through = @(foreach ($k in $a.Keys) { try { $null = & $a[$k]; $k } catch { if ($_.Exception.Message -notmatch 'denied|being used by another process|拒否') { "$k (other error: $($_.Exception.Message))" } } })
     Assert-True ($through.Count -eq 0) "succeeded: $($through -join ', ')"
     Assert-True ($a.Count -eq 19 -and (Get-Listing $s) -ceq $before) "content or listing changed"
   } finally { Unlock-ConfigBSnapshot $lock }
+  Assert-True ((Get-ConfigBSddl $work) -ceq $parentAcl) "the parent folder's permissions were not restored"
 }
 Check "S2 (control): without the lock each of these attempts succeeds, so S1 is not passing for another reason" {
   $names = @((Get-Attempts (New-Snap "names")).Keys); $i = 0
@@ -202,14 +294,20 @@ Check "S4: a file that someone already has open for writing makes the lock fail,
   try { Assert-Throws { Lock-ConfigBSnapshot $s } 'snapshot lock failed' } finally { $w.Dispose() }
   [IO.File]::WriteAllText("$s\main.py", 'free again'); [IO.File]::WriteAllText("$s\added.py", 'x')
 }
-Check "S5: -KeepDeny releases the files but still refuses additions; the folder can still be deleted afterwards" {
-  $s = New-Snap "keep"; Unlock-ConfigBSnapshot (Lock-ConfigBSnapshot $s) -KeepDeny
-  Assert-Throws { [IO.File]::WriteAllText("$s\sympy.py", 'x') } 'denied'
+Check "S5: with no handle left (-KeepDeny, or the launcher is gone) all 19 attempts still fail; the README commands undo it" {
+  $s = New-Snap "keep"; $before = Get-Listing $s
+  Unlock-ConfigBSnapshot (Lock-ConfigBSnapshot $s) -KeepDeny
+  try {
+    $a = Get-Attempts $s
+    $through = @(foreach ($k in $a.Keys) { try { $null = & $a[$k]; $k } catch { } })
+    Assert-True ($through.Count -eq 0 -and $a.Count -eq 19 -and (Get-Listing $s) -ceq $before) "succeeded: $($through -join ', ')"
+  } finally { & icacls $work /remove:d '*S-1-1-0' *> $null; & icacls $s /remove:d '*S-1-1-0' *> $null }
   Remove-Item -LiteralPath $s -Recurse -Force
   Assert-True (-not (Test-Path -LiteralPath $s)) "still there"
 }
 
-Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+# Not Remove-Item: it refuses the claim folders, whose own permissions give this account no delete right.
+try { [IO.Directory]::Delete($work, $true) } catch { Write-Host $_.Exception.Message }
 if (Test-Path -LiteralPath $work) { Write-Host "left behind: $work" }
 Write-Host "operational tests: $script:passed passed, $script:failed failed"
 if ($script:failed -gt 0) { exit 1 } else { exit 0 }

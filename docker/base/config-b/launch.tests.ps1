@@ -318,8 +318,18 @@ Add-Result "QA3c" ($r.Code -ne 0 -and $rec.outcome -ceq "teardown_unconfirmed" -
   "stop and rm fail with a long workload: outcome=$($rec.outcome), teardown_confirmed=$($rec.teardown_confirmed), abandoned=$($rec.workload_abandoned), exit $($r.Code), $([int]$r.Seconds) s"
 Add-Result "QA3c-id" ($rec.container_id -match '\A[0-9a-f]{64}\z' -and $stillThere -ne $null) `
   "recovery identity kept in run.json and the container is reported still present (state: $stillThere), not claimed stopped"
+# T-120 R3: the launcher has ended, the container still runs on the snapshot. The host must still be unable to change it.
+$s = Join-Path $run "snapshot"; $through = @()
+foreach ($op in @(@("rewrite", { [IO.File]::WriteAllText("$s\README.txt", 'x') }), @("delete", { [IO.File]::Delete("$s\README.txt") }), @("rename", { [IO.File]::Move("$s\README.txt", "$s\r2.txt") }),
+    @("add", { [IO.File]::WriteAllText("$s\sympy.py", 'x') }), @("rename folder", { [IO.Directory]::Move("$s\data", "$s\d2") }), @("rename snapshot", { [IO.Directory]::Move($s, "$s-2") }))) {
+  try { $null = & $op[1]; $through += $op[0] } catch { }
+}
+$seen = (& $realDocker exec $name cat /workspace/README.txt 2>&1 | Out-String).Trim()
+Add-Result "LK3" ($stillThere -ceq "running" -and $through.Count -eq 0 -and $seen -ceq "harmless test input") `
+  "teardown unconfirmed, launcher gone, container $stillThere`: host changes that succeeded: $($through.Count) $($through -join ', '); the container reads the original=$($seen -ceq 'harmless test input')"
 Remove-TestContainer $name
 Stop-RecordedWatchers $run
+& icacls $run /remove:d '*S-1-1-0' *> $null; & icacls $s /remove:d '*S-1-1-0' *> $null
 
 # R1: the watchdog dies before the workload exec, stop and rm work -> watcher_died, container removed, bounded.
 $run = Get-RunFolder "kill-before-exec"; $name = "${prefix}kbe"
@@ -505,18 +515,24 @@ try {
   $opRoot = Join-Path $work "op-root"; New-Item -ItemType Directory -Path $opRoot | Out-Null
   $opLedger = Join-Path $work "op-claims"
   $gr = [IO.File]::ReadAllText("$copyDir\gate-root.ps1"); $bu = [IO.File]::ReadAllText("$copyDir\budget.ps1")
-  $gr2 = $gr.Replace("'C:\ProgramData\multiagents-config-b'", "'$opRoot'") + "`nfunction Assert-ConfigBGateRoot([string]`$Root) { }`n"
+  $gr2 = $gr.Replace("'C:\ProgramData\multiagents-config-b'", "'$opRoot'") + "`nfunction Assert-ConfigBGateRoot([string]`$Root) { }`nfunction Assert-ConfigBClaimDir([string]`$Dir) { }`n"
   $bu2 = $bu.Replace("'http://127.0.0.1:8100'", "'$($sm.Url)'") + "`nfunction Get-ConfigBBudgetLedgerDir { return '$opLedger' }`n"
   if ($gr2 -notmatch [regex]::Escape($opRoot) -or $bu2 -match ':8100' -or $bu2 -notmatch [regex]::Escape($sm.Url)) { throw "the test copy was not changed as intended" }
   [IO.File]::WriteAllText("$copyDir\gate-root.ps1", $gr2); [IO.File]::WriteAllText("$copyDir\budget.ps1", $bu2)
   $g = Get-Content -LiteralPath $GatePath -Raw | ConvertFrom-Json -AsHashtable
   $g.scripts = Get-ConfigBScriptHashes $copyDir
   Write-ConfigBState (Join-Path $opRoot "gate.json") $g
-  $opArgs = @("-BudgetSource", "study-manager", "-BudgetId", "7", "-ExperimentId", "11", "-DelegationId", "3")
+  $opImage = (& $realDocker images --no-trunc -q sandbox-base:local | Out-String).Trim()
+  $opNoImage = @("-BudgetSource", "study-manager", "-BudgetId", "7", "-ExperimentId", "11", "-DelegationId", "3")
+  $opArgs = $opNoImage + @("-ImageId", $opImage)
+  # Before OP1, with the budget still unused: only the missing image ID can be the reason.
+  $run = Get-RunFolder "operational-no-image"
+  $r = Invoke-Launch -Name "${prefix}ni" -RunDir $run -Workload "echo x" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opNoImage
+  Add-Result "OP3" ($r.Code -ne 0 -and -not (Test-Path $run) -and $r.Text -match 'needs -ImageId' -and -not (Test-Path "$opLedger\budget-7.json")) "without -ImageId: refused, nothing created, budget not claimed (exit $($r.Code))"
   $run = Get-RunFolder "operational"
   $r = Invoke-Launch -Name "${prefix}op" -RunDir $run -Workload "echo done" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opArgs
   $rec = Read-Record $run
-  Add-Result "OP1" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $rec.gate_provenance -ceq "operational" -and $rec.gate -ceq (Join-Path $opRoot "gate.json") -and $rec.budget_id -eq 7 -and (Test-Path "$opLedger\budget-7.json")) `
+  Add-Result "OP1" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $rec.gate_provenance -ceq "operational" -and $rec.gate -ceq (Join-Path $opRoot "gate.json") -and $rec.budget_id -eq 7 -and $rec.image_id -ceq $opImage -and (Test-Path "$opLedger\budget-7.json")) `
     "copy with a stubbed folder check: outcome=$($rec.outcome), provenance=$($rec.gate_provenance), budget=$($rec.budget_id)"
   # The unstubbed check on the same folder (owned by this account) refuses.
   [IO.File]::WriteAllText("$copyDir\gate-root.ps1", $gr.Replace("'C:\ProgramData\multiagents-config-b'", "'$opRoot'"))

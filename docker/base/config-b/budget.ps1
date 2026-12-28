@@ -1,14 +1,13 @@
 # Config B: the run's budget, read from Study Manager's run_budgets, and the claim that makes each budget single-use
-# (T-120 item 3). Dot-source after lib.ps1. Reads Study Manager only with GET; nothing is written there.
+# (T-120 item 3). Dot-source after lib.ps1 and gate-root.ps1. Reads Study Manager only with GET; nothing is written there.
 
 # Operational launches use this address only. Tests pass another loopback address (launch.ps1 -StudyManagerUrl).
 $script:ConfigBStudyManagerUrl = 'http://127.0.0.1:8100'
 # Study Manager's own sanity bound (run_budgets.BUDGET_SECONDS_MAX); the real ceiling is the delegation's.
 $script:ConfigBBudgetSecondsMax = 10000000
 
-function Get-ConfigBBudgetLedgerDir {
-  return Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'multiagents-config-b\budget-claims'
-}
+# One folder for the whole PC, not one per Windows account: Study Manager is local to the PC, so this covers its budgets.
+function Get-ConfigBBudgetLedgerDir { return $script:ConfigBClaimDir }
 
 # Returns the budget row, or throws. Only a complete 200 answer whose numbers are the given ones counts.
 function Read-ConfigBRunBudget {

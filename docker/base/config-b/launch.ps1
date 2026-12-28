@@ -7,7 +7,7 @@
        outside the run folder (canonical identity, reparse chain checked).
          operational (no -TestOnlyGate): the gate is the one in the fixed root (gate-root.ps1), which only administrators
            can write; the budget comes from Study Manager. The gate path, the Study Manager address and the claim folder
-           cannot be given. Recorded as gate_provenance "operational". Refused when elevated.
+           cannot be given, and -ImageId must be. Recorded as gate_provenance "operational". Refused when elevated.
          test (-TestOnlyGate): -GatePath is given; the budget is -BudgetSeconds (stopgap-test) or a Study Manager that the
            test names. Recorded as "test-only".
     2. Refuse if the run folder's parent chain has a reparse point; create the run folder exclusively; write run.json.
@@ -48,7 +48,7 @@ param(
   [string]$BudgetLedgerDir,
   [Parameter(Mandatory)][string]$RunDir,
   [Parameter(Mandatory)][string]$Workload,
-  # A local image ID (build-image.ps1). Without it the image is lib.ps1's $ConfigBImage, as before.
+  # A local image ID (build-image.ps1). Required for an operational run. In a test, without it the image is lib.ps1's $ConfigBImage.
   [string]$ImageId
 )
 $ErrorActionPreference = "Stop"
@@ -223,6 +223,7 @@ if ($useStudyManager) {
 if ([string]::IsNullOrWhiteSpace($Workload)) { throw "Workload is empty." }
 # An image given by the caller is named by content only: a tag or a repository name is refused, an empty value too.
 $useImageId = $PSBoundParameters.ContainsKey('ImageId')
+if (-not $TestOnlyGate -and -not $useImageId) { throw "An operational run needs -ImageId (sha256:<64 hex>): a tag can point to another image after a rebuild." }
 if ($useImageId -and $ImageId -cnotmatch '\Asha256:[0-9a-f]{64}\z') { throw "ImageId must be 'sha256:' and 64 lowercase hex digits." }
 $image = if ($useImageId) { $ImageId } else { $script:ConfigBImage }
 $script:RunFull = Get-ConfigBFullPath $RunDir
@@ -256,6 +257,7 @@ if ($useStudyManager) {
   $smUrl = if ($TestOnlyGate) { $StudyManagerUrl } else { $script:ConfigBStudyManagerUrl }
   $ledger = if ($TestOnlyGate) { Get-ConfigBFullPath $BudgetLedgerDir } else { Get-ConfigBBudgetLedgerDir }
   Assert-NoReparseChain $ledger
+  if (-not $TestOnlyGate) { Assert-ConfigBClaimDir $ledger }
   $claimPath = Get-ConfigBClaimPath $ledger $BudgetId
   if (Test-Path -LiteralPath $claimPath) { throw "Run budget $BudgetId was already used ($claimPath). Nothing was created." }
   $BudgetSeconds = (Read-ConfigBRunBudget -BaseUrl $smUrl -BudgetId $BudgetId -ExperimentId $ExperimentId -DelegationId $DelegationId).Seconds
@@ -479,7 +481,7 @@ try {
     $script:Record.steps += "snapshot after run $(Get-ExitText $after)"
   }
   if ($lock) {
-    # Held through the check above. If the container may still run, the deny entry stays (the handles end with this process).
+    # Held through the check above. If the container may still run, the deny entries stay: they alone refuse every change.
     $mayRun = ($script:Record.outcome -ceq 'teardown_unconfirmed') -or ($owned -and -not ($teardown -and $teardown.gone))
     try { Unlock-ConfigBSnapshot $lock -KeepDeny:$mayRun } catch { $script:Record.steps += "snapshot unlock: $($_.Exception.Message)" }
   }
