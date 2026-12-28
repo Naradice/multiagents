@@ -24,6 +24,8 @@
     image-mismatch          the inspect of the created container's image reports another image (T-120)
     image-inspect-fail      that inspect fails
     pyver-fail              the in-container Python version query fails
+    pyver-hang              that query never answers
+  The two queries that -ImageId adds are also logged to <RunDir>.queries, whatever the mode.
 #>
 param(
   [Parameter(Mandatory)][string]$GatePath,
@@ -81,6 +83,10 @@ if ((`$mode -eq 'run-fail' -or `$mode -eq 'run-fail-ps-fail') -and `$cmd -eq 'ru
 if (`$mode -eq 'run-fail-ps-fail' -and `$cmd -eq 'ps') { exit 1 }
 if (`$mode -eq 'run-foreign-id' -and `$cmd -eq 'run') { `$null = & `$real @args 2>&1; Write-Output `$env:CFGB_FOREIGN_ID; exit 0 }
 if (`$mode -eq 'inspect-fail' -and `$cmd -eq 'inspect') { exit 1 }
+if (`$env:CFGB_SHIM_RUNDIR -and (`$cmd -eq 'inspect' -or `$cmd -eq 'exec') -and (`$args -join ' ') -match 'python_version|\{\{\.Image\}\}') {
+  Add-Content -LiteralPath (`$env:CFGB_SHIM_RUNDIR + '.queries') -Value (`$args -join ' ')
+}
+if (`$mode -eq 'pyver-hang' -and `$cmd -eq 'exec' -and (`$args -join ' ') -match 'python_version') { Start-Sleep -Seconds 3600 }
 if (`$mode -like 'image-*' -and `$cmd -eq 'inspect' -and (`$args -join ' ') -match '\{\{\.Image\}\}') {
   if (`$mode -eq 'image-mismatch') { Write-Output ('sha256:' + ('0' * 64)); exit 0 }
   exit 1
@@ -463,15 +469,24 @@ foreach ($case in @(
   Stop-RecordedWatchers $run
 }
 
-# Without -ImageId the two queries only add to the record: their failure does not change the run.
-$run = Get-RunFolder "default-noimage"
-$r = Invoke-Launch -Name "${prefix}d1" -RunDir $run -Workload "echo done" -Mode "image-inspect-fail"
+# Without -ImageId neither query is made at all (the log is empty), so a hanging one cannot cost the run anything.
+# The -ImageId run of IM1 is the control: the same log holds both queries.
+$q = @(Get-Content -LiteralPath ((Get-RunFolder "image-id") + ".queries") -ErrorAction SilentlyContinue)
+$run = Get-RunFolder "default-noquery"
+$r = Invoke-Launch -Name "${prefix}d1" -RunDir $run -Workload "echo done" -Mode "pyver-hang"
 $rec = Read-Record $run
-$run2 = Get-RunFolder "default-nover"
-$r2 = Invoke-Launch -Name "${prefix}d2" -RunDir $run2 -Workload "echo done" -Mode "pyver-fail"
-$rec2 = Read-Record $run2
-Add-Result "IM7" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $null -eq $rec.image_id -and $r2.Code -eq 0 -and $rec2.outcome -ceq "ok" -and $null -eq $rec2.python_version) `
-  "default image: image query fails -> $($rec.outcome); version query fails -> $($rec2.outcome)"
+Add-Result "IM7" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and -not (Test-Path ($run + ".queries")) -and $null -eq $rec.image_id -and $null -eq $rec.python_version -and
+    @($q -match 'python_version').Count -eq 1 -and @($q -match '\.Image').Count -eq 1) `
+  "default image: outcome=$($rec.outcome), extra queries made=$(Test-Path ($run + '.queries')); -ImageId control made $($q.Count)"
+
+# With -ImageId a query that never answers is bounded: no workload, container removed, not ok.
+$run = Get-RunFolder "pyver-hang"; $name = "${prefix}ph"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "pyver-hang" -Extra @("-ImageId", $baseId)
+$rec = Read-Record $run
+$started = (Test-Path (Join-Path $run "workload-exec.out.log")) -or (Test-Path (Join-Path $run "out\workload.log"))
+Add-Result "IM9" ($r.Code -ne 0 -and $rec.outcome -ceq "python_version_unavailable" -and -not $started -and $rec.teardown_confirmed -eq $true -and ($null -eq (Get-ContainerState $name)) -and $r.Seconds -lt 200) `
+  "version query hangs: outcome=$($rec.outcome), workload started=$started, $([int]$r.Seconds) s"
+Stop-RecordedWatchers $run
 
 # An explicit -ImageId does not get past the gate: missing, or not passed, is refused with nothing created.
 $badGate = Join-Path $work "gate-failed.json"

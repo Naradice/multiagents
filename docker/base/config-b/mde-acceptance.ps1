@@ -2,10 +2,11 @@
 .SYNOPSIS
   MDE's acceptance on one config B image: its two allowlisted scripts give the same results under config B limits.
 .DESCRIPTION
-  Copies scripts/sum_identity.py and scripts/polynomial_always_prime.py from the MDE commit (raw bytes; refused unless
-  the sha256 equals allowlist.json of that commit) and mde-acceptance.py into a new one-commit repo, runs it once through
-  launch.ps1 -ImageId (test-only gate, 600 s budget), runs the same file with -ReferencePython, and compares. Also checks
-  the platform and package versions reported from inside the container. Exit 0 = everything matches.
+  Takes only the reviewed MDE commit and the two script hashes pinned below (held here, not read from the MDE repo);
+  anything else is refused before any of it is run. Copies the two scripts (raw bytes) and mde-acceptance.py into a new
+  one-commit repo, runs it once through launch.ps1 -ImageId (test-only gate, 600 s budget), then runs the same files with
+  -ReferencePython on the host and compares. Also checks the platform and package versions reported from inside the
+  container. Exit 0 = everything matches. The host run is for these reviewed scripts only, never for generated code.
 #>
 param(
   [Parameter(Mandatory)][string]$ImageId,
@@ -17,25 +18,41 @@ param(
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "lib.ps1")
+
+# The reviewed MDE commit and the sha256 of its two allowlisted scripts (raw blob bytes). Changing either needs a review
+# of this repo. The MDE repo's own allowlist.json is not consulted: it cannot approve itself.
+$ReviewedCommit = "7ca6829fe4cfe8911161282639c4a28e333434d7"
+$TrustedScripts = [ordered]@{
+  "sum_identity" = "b64bedd27378ac5361e20f41ae437517b245177c02562170d3b3f77429fad12b"
+  "polynomial_always_prime" = "545e45fd09beaa0bb059291d0d3892eb72e43b41095126d403bf9a5eb4ad8e71"
+}
+if ($MdeCommit -cne $ReviewedCommit) { throw "refused: '$MdeCommit' is not the reviewed MDE commit $ReviewedCommit" }
+
+# The blob's bytes as git writes them: no shell, arguments passed one by one, no text decoding.
+function Read-Blob([string]$Spec) {
+  $psi = [System.Diagnostics.ProcessStartInfo]::new("git")
+  $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true
+  foreach ($a in @("-C", (Get-ConfigBFullPath $MdeRepo), "cat-file", "blob", $Spec)) { $psi.ArgumentList.Add($a) }
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $m = [System.IO.MemoryStream]::new()
+  $p.StandardOutput.BaseStream.CopyTo($m); $p.WaitForExit()
+  if ($p.ExitCode -ne 0) { throw "could not read $Spec from $MdeRepo" }
+  return , $m.ToArray()
+}
+# Both are read and checked before anything is created or run.
+$blobs = @{}
+foreach ($name in $TrustedScripts.Keys) {
+  $bytes = Read-Blob "$($ReviewedCommit):scripts/$name.py"
+  $sha = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+  if ($sha -cne $TrustedScripts[$name]) { throw "refused: scripts/$name.py is not the reviewed file (sha256 $sha)" }
+  $blobs[$name] = $bytes
+}
+
 $work = Get-ConfigBFullPath $WorkDir
 New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
 $repo = Join-Path $work "repo"; $code = Join-Path $repo "code"
 New-Item -ItemType Directory -Path $code | Out-Null
-
-# cat-file through cmd: a PowerShell pipeline would rewrite the bytes.
-function Save-Blob([string]$Path, [string]$To) {
-  & cmd /c "git -C `"$MdeRepo`" cat-file blob $($MdeCommit):$Path > `"$To`""
-  if ($LASTEXITCODE -ne 0) { throw "could not read $Path at $MdeCommit from $MdeRepo" }
-}
-Save-Blob "allowlist.json" (Join-Path $work "allowlist.json")
-$allow = (Get-Content -LiteralPath (Join-Path $work "allowlist.json") -Raw | ConvertFrom-Json).entries
-if (@($allow).Count -ne 2) { throw "expected exactly two allowlisted scripts" }
-foreach ($name in @("sum_identity", "polynomial_always_prime")) {
-  $to = Join-Path $code "$name.py"
-  Save-Blob "scripts/$name.py" $to
-  $entry = @($allow | Where-Object { $_.name -ceq $name })
-  if ($entry.Count -ne 1 -or (Get-FileSha256 $to) -cne $entry[0].sha256) { throw "$name.py does not match allowlist.json" }
-}
+foreach ($name in $TrustedScripts.Keys) { [System.IO.File]::WriteAllBytes((Join-Path $code "$name.py"), $blobs[$name]) }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "mde-acceptance.py") -Destination $code
 
 & git -C $repo init -q
@@ -43,15 +60,15 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot "mde-acceptance.py") -Destinatio
 & git -C $repo -c user.email=t@t.invalid -c user.name=test commit -q -m "MDE allowlisted scripts at $MdeCommit"
 $commit = (& git -C $repo rev-parse HEAD).Trim()
 
-$refOut = Join-Path $work "reference"; New-Item -ItemType Directory -Path $refOut | Out-Null
-& $ReferencePython -I (Join-Path $code "mde-acceptance.py") --out $refOut
-if ($LASTEXITCODE -ne 0) { throw "the reference run failed" }
-
 $run = Join-Path $work "run"
 & pwsh -NoProfile -File (Join-Path $PSScriptRoot "launch.ps1") -Name "$($script:ConfigBTestPrefix)mde-$([guid]::NewGuid().ToString('N').Substring(0, 8))" `
   -RepoDir $repo -ApprovedCommit $commit -AllowedFolder code -BudgetSeconds 600 -BudgetSource stopgap-test -GatePath $GatePath -TestOnlyGate `
   -RunDir $run -Workload "python3 mde-acceptance.py --environment --out /out" -ImageId $ImageId
 if ($LASTEXITCODE -ne 0) { throw "the config B run failed; see $run" }
+
+$refOut = Join-Path $work "reference"; New-Item -ItemType Directory -Path $refOut | Out-Null
+& $ReferencePython -I (Join-Path $code "mde-acceptance.py") --out $refOut
+if ($LASTEXITCODE -ne 0) { throw "the reference run failed" }
 
 $rec = Get-Content -LiteralPath (Join-Path $run "run.json") -Raw | ConvertFrom-Json
 $envRec = Get-Content -LiteralPath (Join-Path $run "out\environment.json") -Raw | ConvertFrom-Json

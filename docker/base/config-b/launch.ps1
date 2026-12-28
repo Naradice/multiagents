@@ -309,11 +309,14 @@ try {
     $script:Record.outcome = "ownership_unverified"
     throw "docker run reported an ID that is not this run's container"
   }
-  # The record names the image the container was created from, as docker reports it (MDE: fix and record by sha256).
-  $im = Invoke-BoundedDocker @("inspect", "-f", "{{.Image}}", $owned)
-  if ($im.ExitCode -eq 0 -and $im.Out.Trim() -cmatch '\Asha256:[0-9a-f]{64}\z') { $script:Record.image_id = $im.Out.Trim() }
-  if ($useImageId -and $script:Record.image_id -cne $ImageId) {
-    $script:Record.outcome = "image_mismatch"; throw "the container's image is not the requested one"
+  # With -ImageId only (the default path makes no extra docker call): the record names the image the container was
+  # created from, as docker reports it, and it must be the requested one.
+  if ($useImageId) {
+    $im = Invoke-BoundedDocker @("inspect", "-f", "{{.Image}}", $owned)
+    if ($im.ExitCode -eq 0 -and $im.Out.Trim() -cmatch '\Asha256:[0-9a-f]{64}\z') { $script:Record.image_id = $im.Out.Trim() }
+    if ($script:Record.image_id -cne $ImageId) {
+      $script:Record.outcome = "image_mismatch"; throw "the container's image is not the requested one"
+    }
   }
   $st = Invoke-BoundedDocker @("inspect", "-f", "{{.State.StartedAt}}", $owned)
   $startedRaw = $st.Out.Trim()
@@ -346,15 +349,17 @@ try {
   if ($sc.ExitCode -ne 0) { $script:Record.outcome = "self_check_failed"; throw "self-check failed" }
   if (-not (Test-WatchersAlive)) { $script:Record.outcome = "watcher_died_before_workload"; throw "a watcher is not running before the workload" }
 
-  # The CPython version in this container, asked before the workload runs (nothing has written to it yet). With
-  # -ImageId the record must hold it, or the workload does not run; without it the value is recorded if it can be read.
-  $pv = Invoke-BoundedDocker @("exec", $owned, "python3", "-I", "-c", 'import platform; print(platform.python_implementation(), platform.python_version())') ([Math]::Min([double]30, (Get-DeadlineSeconds)))
-  if ($pv.ExitCode -eq 0 -and $pv.Out.Trim() -cmatch '\ACPython ([0-9]+\.[0-9]+\.[0-9]+)\z') { $script:Record.python_version = $Matches[1] }
-  Assert-BeforeDeadline "python version"
-  if ($useImageId -and -not $script:Record.python_version) {
-    $script:Record.outcome = "python_version_unavailable"; throw "the CPython version in the container could not be read ($(Get-ExitText $pv))"
+  # With -ImageId only: the CPython version in this container, asked before the workload runs (nothing has written to it
+  # yet). The record must hold it, or the workload does not run. The call counts against the launcher's own deadline.
+  if ($useImageId) {
+    $pv = Invoke-BoundedDocker @("exec", $owned, "python3", "-I", "-c", 'import platform; print(platform.python_implementation(), platform.python_version())') ([Math]::Min([double]30, (Get-DeadlineSeconds)))
+    if ($pv.ExitCode -eq 0 -and $pv.Out.Trim() -cmatch '\ACPython ([0-9]+\.[0-9]+\.[0-9]+)\z') { $script:Record.python_version = $Matches[1] }
+    Assert-BeforeDeadline "python version"
+    if (-not $script:Record.python_version) {
+      $script:Record.outcome = "python_version_unavailable"; throw "the CPython version in the container could not be read ($(Get-ExitText $pv))"
+    }
+    if (-not (Test-WatchersAlive)) { $script:Record.outcome = "watcher_died_before_workload"; throw "a watcher is not running before the workload" }
   }
-  if (-not (Test-WatchersAlive)) { $script:Record.outcome = "watcher_died_before_workload"; throw "a watcher is not running before the workload" }
 
   # ── 8. Workload: stdout and stderr go to /out (QA1). Watchers and the launcher's own deadline are checked while it runs. ──
   # The workload runs in its own process (workload-exec.ps1). Its state is polled, never waited on without a bound.
