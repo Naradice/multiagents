@@ -231,7 +231,7 @@ $scResult = Join-Path $script:RunFull "self-check.json"
 $script:Record = [ordered]@{
   name = $Name; budget_seconds = $BudgetSeconds; budget_source = $BudgetSource; grace_seconds = $script:ConfigBGraceSeconds
   approved_commit = $ApprovedCommit; allowed_folder = $AllowedFolder; gate = $gateFull; gate_provenance = $gateProvenance
-  image_ref = $image; image_id = $null
+  image_ref = $image; image_id = $null; python_version = $null
   level = 2; config = "B"; started_utc = (Get-ConfigBNowUtc).ToString("o"); outcome = $null
   run_label = $null; container_id = $null; unverified_container_ids = @(); cleanup = $null; steps = @()
 }
@@ -344,6 +344,16 @@ try {
   $script:Record.steps += "self-check $(Get-ExitText $sc)"
   Assert-BeforeDeadline "self-check" ($sc.TimedOut -and $scLimit -lt $StepTimeoutSeconds)
   if ($sc.ExitCode -ne 0) { $script:Record.outcome = "self_check_failed"; throw "self-check failed" }
+  if (-not (Test-WatchersAlive)) { $script:Record.outcome = "watcher_died_before_workload"; throw "a watcher is not running before the workload" }
+
+  # The CPython version in this container, asked before the workload runs (nothing has written to it yet). With
+  # -ImageId the record must hold it, or the workload does not run; without it the value is recorded if it can be read.
+  $pv = Invoke-BoundedDocker @("exec", $owned, "python3", "-I", "-c", 'import platform; print(platform.python_implementation(), platform.python_version())') ([Math]::Min([double]30, (Get-DeadlineSeconds)))
+  if ($pv.ExitCode -eq 0 -and $pv.Out.Trim() -cmatch '\ACPython ([0-9]+\.[0-9]+\.[0-9]+)\z') { $script:Record.python_version = $Matches[1] }
+  Assert-BeforeDeadline "python version"
+  if ($useImageId -and -not $script:Record.python_version) {
+    $script:Record.outcome = "python_version_unavailable"; throw "the CPython version in the container could not be read ($(Get-ExitText $pv))"
+  }
   if (-not (Test-WatchersAlive)) { $script:Record.outcome = "watcher_died_before_workload"; throw "a watcher is not running before the workload" }
 
   # ── 8. Workload: stdout and stderr go to /out (QA1). Watchers and the launcher's own deadline are checked while it runs. ──
