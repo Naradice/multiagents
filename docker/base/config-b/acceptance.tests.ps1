@@ -84,6 +84,7 @@ function New-GateRecord([string]$WdSha, [string]$OwSha, [string]$LibH, [string]$
   return @{
     accept_6b = @{ passed = $true; watchdog_sha256 = $WdSha; lib_sha256 = $LibH; sandbox_lib_sha256 = $SblH }
     accept_7b = @{ passed = $true; output_watch_sha256 = $OwSha; lib_sha256 = $LibH; sandbox_lib_sha256 = $SblH }
+    scripts = Get-ConfigBScriptHashes
   }
 }
 
@@ -382,6 +383,33 @@ Check "QA1: the gate closes when lib.ps1 or sandbox-lib.ps1 changes (and when li
   Assert-Throws { Assert-ConfigBGate -GatePath $g -SandboxLibPath $editedSbl } "sandbox-lib\.ps1"
   $mutLib = New-ConfigBMutant "lib" "lib.ps1" '& docker stop -t $script:ConfigBStopTimeoutSeconds $Name *> $null' '$null = 0'
   Assert-Throws { Assert-ConfigBGate -GatePath $g -LibPath $mutLib } "lib\.ps1"
+}
+
+# ── T-120 item 4 (E): the gate covers every script a launch runs ──
+Check "T-120 E: a change to any launch script, a missing entry and an extra entry each close the gate" {
+  $g = Join-Path $WorkDir "gate-e.json"
+  $wd = Get-FileSha256 (Join-Path $PSScriptRoot "watchdog.ps1"); $ow = Get-FileSha256 (Join-Path $PSScriptRoot "output-watch.ps1")
+  $copy = Join-Path $WorkDir "scripts\config-b"; New-Item -ItemType Directory -Path $copy | Out-Null
+  foreach ($n in $script:ConfigBGatedScripts) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $n) -Destination (Join-Path $copy $n) }
+  Write-ConfigBState $g (New-GateRecord $wd $ow $libSha $sblSha)
+  Assert-True ((Assert-ConfigBGate -GatePath $g -ScriptFolder $copy) -eq "gate open") "open on an identical copy"
+  foreach ($n in $script:ConfigBGatedScripts) {
+    $f = Join-Path $copy $n; $was = [System.IO.File]::ReadAllBytes($f)
+    [System.IO.File]::WriteAllBytes($f, $was + [byte]10)
+    Assert-Throws { Assert-ConfigBGate -GatePath $g -ScriptFolder $copy } ([regex]::Escape("current $n."))
+    [System.IO.File]::WriteAllBytes($f, $was)
+  }
+  $rec = New-GateRecord $wd $ow $libSha $sblSha; $rec.scripts.Remove("process.ps1"); Write-ConfigBState $g $rec
+  Assert-Throws { Assert-ConfigBGate -GatePath $g } "exactly the launch scripts \(process\.ps1\)"
+  $rec = New-GateRecord $wd $ow $libSha $sblSha; $rec.scripts["other.ps1"] = "0" * 64; Write-ConfigBState $g $rec
+  Assert-Throws { Assert-ConfigBGate -GatePath $g } "exactly the launch scripts \(other\.ps1\)"
+  $rec = New-GateRecord $wd $ow $libSha $sblSha; $rec.Remove("scripts"); Write-ConfigBState $g $rec
+  Assert-Throws { Assert-ConfigBGate -GatePath $g } "exactly the launch scripts"
+  # Every script that launch.ps1 or a script it starts names is in the list.
+  $used = @($script:ConfigBGatedScripts | Where-Object { $_ -like '*.ps1' } | ForEach-Object {
+    [regex]::Matches((@(Get-Content -LiteralPath (Join-Path $PSScriptRoot $_) | Where-Object { $_ -notmatch '^\s*#' }) -join "`n"), '(?:PSScriptRoot|Invoke-ChildScript|Start-WatcherProcess) "([^"]+\.(?:ps1|sh))"') | ForEach-Object { $_.Groups[1].Value.Replace('\', '/') } } | Sort-Object -Unique)
+  $missing = @($used | Where-Object { $script:ConfigBGatedScripts -cnotcontains $_ })
+  Assert-True ($used.Count -ge 13 -and $missing.Count -eq 0) "used but not in the gate: $($missing -join ', ') (found $($used.Count))"
 }
 
 # ── QA2: the gate needs a real boolean true, a present script, and a well-formed hash ──
@@ -1240,6 +1268,7 @@ if ($GatePath) {
     $rec.accept_6b.at_utc = (Get-ConfigBNowUtc).ToString("o"); $rec.accept_7b.at_utc = (Get-ConfigBNowUtc).ToString("o")
     Write-ConfigBState $GatePath $rec
     Write-Host "gate record written: $GatePath"
+    Write-Host "gate sha256: $(Get-FileSha256 (Get-ConfigBFullPath $GatePath))"
   } else {
     Write-Host "gate record NOT written (6b/7b or a check failed)."
   }

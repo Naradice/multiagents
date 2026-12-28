@@ -11,16 +11,23 @@
     run-foreign-id          `docker run` creates ours, then reports a FOREIGN id  (R2-c)
     inspect-fail            every `docker inspect` fails                         (R2-c)
     run-fail-ps-fail        `docker run` fails, and the label lookup fails       (R2-c)
+    ps-fail                 only the label lookup fails                          (T-120 QA F1)
+    old-fail, old-hang      the check for containers of earlier runs fails, or never answers  (T-120 F2)
+    old-all                 that check is not filtered (see below)               (T-120 F2)
+    run-refuse              `docker run` fails and creates nothing               (T-120 QA F1, control)
     hang-info               `docker info` never answers                          (R1/QA3-d)
     hang-run                `docker run` creates ours, then never answers        (R1/QA3-d)
     hang-run-ps             the same, and the label lookup never answers         (R1/QA3-d)
     hang-after-exec         from the workload exec on, stop, rm and state queries never answer (watchers alive but stuck)
     slow-self-check         self-check is delayed past the launcher's deadline, watchers stuck meanwhile (R1/QA3-f)
-    exec-tamper             appends to a snapshot file during the workload        (R3: detection)
+    exec-tamper             tries to rewrite, delete, rename and add in the snapshot during the workload (T-120 item 5)
+    exec-unlock-add         removes the deny entry (same account), then adds a file  (R3: detection after the run)
     exec-readonly           makes run.json read-only during the workload          (R5)
   Modes that act on the workload only do so for the workload's own exec (its command line contains workload.log).
-  Every container the tests start has the name prefix sandbox-cfgb-rev-<group>-. The foreign container is named <prefix>foreign.
-  -Group runs one independent part. Groups can run at the same time, each with its own -WorkDir.
+  Every container the tests start has the name prefix sandbox-cfgb-rev-<group>-<6 hex, new each time>-. The foreign container is named <prefix>foreign.
+  -Group runs one independent part. Groups can run at the same time, each with its own -WorkDir: the launcher refuses while any
+  config B run container exists on the PC, so the shim hides those of other groups and of real runs (names without this group's
+  prefix) from that one check. launch.ps1 has no switch for this. Mode old-all shows the launcher everything.
     image-mismatch          the inspect of the created container's image reports another image (T-120)
     image-inspect-fail      that inspect fails
     pyver-fail              the in-container Python version query fails
@@ -30,16 +37,17 @@
 param(
   [Parameter(Mandatory)][string]$GatePath,
   [Parameter(Mandatory)][string]$WorkDir,
-  [ValidateSet('all', 'gate', 'image', 'run', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check')][string]$Group = 'all'
+  [ValidateSet('all', 'gate', 'image', 'run', 'lock', 'budget', 'operational', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check', 'leftover')][string]$Group = 'all'
 )
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
 . (Join-Path $here "lib.ps1")
 . (Join-Path $here "process.ps1")
+. (Join-Path $here "fake-sm.ps1")
 $launch = Join-Path $here "launch.ps1"
 $copy = Join-Path $here "snapshot-copy.ps1"
 $realDocker = @((Get-Command docker -CommandType Application).Source)[0]   # first match only (docker.exe)
-$prefix = "sandbox-cfgb-rev-$Group-"
+$prefix = "sandbox-cfgb-rev-$Group-$([guid]::NewGuid().ToString("N").Substring(0, 6))-"   # own names per run: another test run on the PC is never touched
 function Test-Group([string]$G) { return ($Group -ceq 'all') -or ($Group -ceq $G) }
 $work = Get-ConfigBFullPath $WorkDir
 New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
@@ -80,7 +88,17 @@ New-Item -ItemType Directory -Path $shimDir | Out-Null
 if (`$mode -match 'stop-rm-fail' -and (`$cmd -eq 'stop' -or `$cmd -eq 'rm')) { exit 1 }
 if (`$mode -eq 'rm-fail' -and `$cmd -eq 'rm') { exit 1 }
 if ((`$mode -eq 'run-fail' -or `$mode -eq 'run-fail-ps-fail') -and `$cmd -eq 'run') { `$null = & `$real @args 2>&1; exit 1 }
-if (`$mode -eq 'run-fail-ps-fail' -and `$cmd -eq 'ps') { exit 1 }
+# Two different lookups: containers of any earlier run (label key only), and this run's own container (label=<guid>).
+`$isOld = `$cmd -eq 'ps' -and `$args -ccontains 'label=multiagents.config-b.run'
+if (`$mode -eq 'old-fail' -and `$isOld) { exit 1 }
+if (`$mode -eq 'old-hang' -and `$isOld) { Start-Sleep -Seconds 3600 }
+if (`$isOld -and `$mode -ne 'old-all') {
+  `$rows = @(& `$real @args); `$code = `$LASTEXITCODE
+  `$rows | Where-Object { `$_ -clike '* $prefix*' }
+  exit `$code
+}
+if (`$mode -in @('run-fail-ps-fail', 'ps-fail') -and `$cmd -eq 'ps') { exit 1 }
+if (`$mode -eq 'run-refuse' -and `$cmd -eq 'run') { exit 125 }
 if (`$mode -eq 'run-foreign-id' -and `$cmd -eq 'run') { `$null = & `$real @args 2>&1; Write-Output `$env:CFGB_FOREIGN_ID; exit 0 }
 if (`$mode -eq 'inspect-fail' -and `$cmd -eq 'inspect') { exit 1 }
 if (`$env:CFGB_SHIM_RUNDIR -and (`$cmd -eq 'inspect' -or `$cmd -eq 'exec') -and (`$args -join ' ') -match 'python_version|\{\{\.Image\}\}') {
@@ -110,7 +128,19 @@ if (`$mode -match 'kill-wd' -and `$isWorkload) {
   Stop-Process -Id ([int]`$st.pid) -Force -ErrorAction SilentlyContinue
   Start-Sleep -Seconds 1
 }
-if (`$mode -eq 'exec-tamper' -and `$isWorkload) { Add-Content -LiteralPath (Join-Path `$env:CFGB_SHIM_SNAP 'README.txt') -Value 'tampered' }
+if (`$mode -eq 'exec-tamper' -and `$isWorkload) {
+  `$s = `$env:CFGB_SHIM_SNAP; `$log = `$env:CFGB_SHIM_RUNDIR + '.tamper'
+  `$ops = [ordered]@{
+    rewrite = { [IO.File]::WriteAllText("`$s\README.txt", 'tampered') }; delete = { [IO.File]::Delete("`$s\data\input.csv") }
+    rename = { [IO.File]::Move("`$s\data\notes.txt", "`$s\data\n2.txt") }; add = { [IO.File]::WriteAllText("`$s\sympy.py", 'x') }
+    addsub = { [IO.File]::WriteAllText("`$s\data\numpy.py", 'x') }
+  }
+  foreach (`$k in `$ops.Keys) { try { `$null = & `$ops[`$k]; Add-Content -LiteralPath `$log -Value "`$k DONE" } catch { Add-Content -LiteralPath `$log -Value "`$k failed" } }
+}
+if (`$mode -eq 'exec-unlock-add' -and `$isWorkload) {
+  `$null = & icacls `$env:CFGB_SHIM_SNAP /remove:d '*S-1-1-0'
+  [IO.File]::WriteAllText((Join-Path `$env:CFGB_SHIM_SNAP 'sympy.py'), 'x')
+}
 if (`$mode -eq 'exec-readonly' -and `$isWorkload) { (Get-Item -LiteralPath `$env:CFGB_SHIM_RUNJSON).IsReadOnly = `$true }
 `$input | & `$real @args
 exit `$LASTEXITCODE
@@ -118,7 +148,8 @@ exit `$LASTEXITCODE
 
 function Invoke-Launch {
   param([string]$Name, [string]$RunDir, [string]$Workload, [string]$Mode = "", [string]$Gate = $GatePath,
-        [string[]]$Extra = @(), [switch]$NoTestOnly, [string]$Repo = $repo, [int]$Budget = 300, [string]$Foreign = "")
+        [string[]]$Extra = @(), [switch]$NoTestOnly, [string]$Repo = $repo, [int]$Budget = 300, [string]$Foreign = "",
+        [string[]]$BudgetArgs = @(), [string]$Launcher = $launch)
   $keys = @("PATH", "CFGB_SHIM", "CFGB_SHIM_SNAP", "CFGB_SHIM_RUNJSON", "CFGB_SHIM_RUNDIR", "CFGB_FOREIGN_ID")
   $saved = @{}; foreach ($k in $keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
   try {
@@ -128,9 +159,11 @@ function Invoke-Launch {
     $env:CFGB_SHIM_RUNJSON = (Join-Path $RunDir "run.json")
     $env:CFGB_SHIM_RUNDIR = $RunDir
     $env:CFGB_FOREIGN_ID = $Foreign
-    $argList = @("-NoProfile", "-File", $launch, "-Name", $Name, "-RepoDir", $Repo, "-ApprovedCommit", $commit, "-AllowedFolder", "work",
-      "-BudgetSeconds", "$Budget", "-BudgetSource", "stopgap-test", "-GatePath", $Gate, "-RunDir", $RunDir, "-Workload", $Workload)
-    $argList += $Extra
+    if ($BudgetArgs.Count -eq 0) { $BudgetArgs = @("-BudgetSeconds", "$Budget", "-BudgetSource", "stopgap-test") }
+    $argList = @("-NoProfile", "-File", $Launcher, "-Name", $Name, "-RepoDir", $Repo, "-ApprovedCommit", $commit, "-AllowedFolder", "work",
+      "-RunDir", $RunDir, "-Workload", $Workload)
+    $argList += $BudgetArgs + $Extra
+    if ($Gate) { $argList += @("-GatePath", $Gate) }
     if (-not $NoTestOnly) { $argList += "-TestOnlyGate" }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     # The launcher runs as a process with its output in files: capturing a pipe would wait for every process that inherited it.
@@ -165,6 +198,21 @@ function Stop-RecordedWatchers([string]$RunDir) {
     if (Test-Path $p) { $s = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json; if ($s.pid) { Stop-Process -Id ([int]$s.pid) -Force -ErrorAction SilentlyContinue } }
   }
 }
+# T-120: the launcher has ended but its container still runs on the snapshot. Tries to change the snapshot from the host, and
+# reads it from the container. Ok only if every change fails and the container still reads the original.
+function Test-SnapshotStillProtected([string]$RunDir, [string]$Name) {
+  $s = Join-Path $RunDir "snapshot"; $through = @()
+  foreach ($op in @(@("rewrite", { [IO.File]::WriteAllText("$s\README.txt", 'x') }), @("delete", { [IO.File]::Delete("$s\README.txt") }), @("rename", { [IO.File]::Move("$s\README.txt", "$s\r2.txt") }),
+      @("add", { [IO.File]::WriteAllText("$s\sympy.py", 'x') }), @("rename folder", { [IO.Directory]::Move("$s\data", "$s\d2") }), @("rename snapshot", { [IO.Directory]::Move($s, "$s-2") }))) {
+    try { $null = & $op[1]; $through += $op[0] } catch { }
+  }
+  $state = Get-ContainerState $Name
+  $seen = (& $realDocker exec $Name cat /workspace/README.txt 2>&1 | Out-String).Trim() -ceq "harmless test input"
+  return [pscustomobject]@{ Ok = ($state -ceq "running" -and $through.Count -eq 0 -and $seen); Text = "container $state, host changes that succeeded: $($through.Count) $($through -join ', '), the container reads the original=$seen" }
+}
+# The README's commands, after the container is gone.
+function Remove-DenyEntries([string]$RunDir) { & icacls $RunDir /remove:d '*S-1-1-0' *> $null; & icacls (Join-Path $RunDir "snapshot") /remove:d '*S-1-1-0' *> $null }
+function Get-DenyCount([string]$RunDir) { return @(@(& icacls $RunDir) + @(& icacls (Join-Path $RunDir "snapshot")) | Where-Object { $_ -match 'DENY' }).Count }
 function Get-RunFolder([string]$Tag) { return (Join-Path $work "run-$Tag") }
 
 # A foreign container that must survive every test untouched: created and started by the test itself.
@@ -173,6 +221,69 @@ $foreignName = "${prefix}foreign"
 & $realDocker start $foreignName | Out-Null
 $foreignId = (& $realDocker inspect -f '{{.Id}}' $foreignName | Out-String).Trim()
 function Test-ForeignIntact { return ((Get-ContainerState $foreignName) -ceq "running") -and ((& $realDocker inspect -f '{{.Id}}' $foreignName | Out-String).Trim() -ceq $foreignId) }
+
+# T-120 F2: a stand-in for the container of an earlier run (the run label, no config B limits), in the given state.
+function New-Leftover([string]$Tag, [string]$State) {
+  $n = "$prefix$Tag"
+  & $realDocker create --name $n --label "multiagents.config-b.run=$([guid]::NewGuid().ToString())" sandbox-base:local sleep 3000 | Out-Null
+  if ($State -cne 'created') { & $realDocker start $n | Out-Null }
+  if ($State -ceq 'exited') { & $realDocker kill $n | Out-Null }
+  if ($State -ceq 'paused') { & $realDocker pause $n | Out-Null }
+  if ((Get-ContainerState $n) -cne $State) { throw "test container '$n' is not $State" }
+  return [pscustomobject]@{ Name = $n; State = $State; Id = (& $realDocker inspect -f '{{.Id}}' $n | Out-String).Trim() }
+}
+# The console wraps long error lines, so the text is compared without white space and wrap marks.
+function Test-RefusedByLeftover($R, [string]$RunDir, $Old) {
+  $same = (Get-ContainerState $Old.Name) -ceq $Old.State -and (& $realDocker inspect -f '{{.Id}}' $Old.Name | Out-String).Trim() -ceq $Old.Id
+  $flat = $R.Text -replace '\x1b\[[0-9;]*m', '' -replace '[\s|]', ''
+  return $R.Code -ne 0 -and -not (Test-Path $RunDir) -and $same -and $flat.Contains('AcontainerofanearlierconfigBrunstillexists') -and $flat.Contains($Old.Name)
+}
+
+if (Test-Group 'leftover') {
+# ── T-120 F2, the owner's condition: while a container of an earlier run exists, or docker cannot tell, no new run starts. ──
+$sm = Start-FakeSm @{ 7 = @{ Status = 200; Body = (New-FakeBudgetBody) } }
+try {
+  $ledger = Join-Path $work "claims"; New-Item -ItemType Directory -Path $ledger | Out-Null
+  $claim = Join-Path $ledger "budget-7.json"
+  $b7 = @("-BudgetSource", "study-manager", "-BudgetId", "7", "-ExperimentId", "11", "-DelegationId", "3", "-StudyManagerUrl", $sm.Url, "-BudgetLedgerDir", $ledger)
+  $bad = @()
+  foreach ($state in @("running", "paused", "exited", "created")) {
+    $old = New-Leftover "old-$state" $state; $run = Get-RunFolder "old-$state"
+    $r = Invoke-Launch -Name "${prefix}n-$state" -RunDir $run -Workload "echo x" -BudgetArgs $b7 -Mode "old-all"
+    if (-not (Test-RefusedByLeftover $r $run $old) -or (Test-Path $claim)) { $bad += "$state (exit $($r.Code))" }
+    Remove-TestContainer $old.Name
+  }
+  Add-Result "LO1" ($bad.Count -eq 0) "a container of an earlier run, running, paused, exited or only created: refused and named, no run folder, budget not claimed, container untouched $($bad -join '; ')"
+  foreach ($c in @(@("LO2", "old-fail", "exit1"), @("LO3", "old-hang", "timeout"))) {
+    $run = Get-RunFolder $c[1]
+    $r = Invoke-Launch -Name "${prefix}$($c[1])" -RunDir $run -Workload "echo x" -BudgetArgs $b7 -Mode $c[1]
+    Add-Result $c[0] ($r.Code -ne 0 -and -not (Test-Path $run) -and -not (Test-Path $claim) -and $r.Text -match 'Could not check for containers' -and $r.Seconds -lt 90) `
+      "$($c[1]): refused, no run folder, budget not claimed (exit $($r.Code), $([int]$r.Seconds) s)"
+  }
+  # Control: the same launch works once nothing is left.
+  $run = Get-RunFolder "after-removal"
+  $r = Invoke-Launch -Name "${prefix}after" -RunDir $run -Workload "echo done" -BudgetArgs $b7
+  $rec = Read-Record $run
+  Add-Result "LO4" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and (Test-Path $claim)) "after the containers were removed by hand, the same launch runs: outcome=$($rec.outcome)"
+} finally { Stop-FakeSm $sm }
+
+# The accepted state itself: a real run whose container outlives the launcher and both watchers.
+$run = Get-RunFolder "outlived"; $name = "${prefix}outlived"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "sleep 60" -Mode "stop-rm-fail+kill-wd"
+$rec = Read-Record $run
+Stop-RecordedWatchers $run
+$old = [pscustomobject]@{ Name = $name; State = "running"; Id = $rec.container_id }
+# F2 itself: the run folder can be renamed once the killed watchers and the abandoned docker exec (60 s, it holds log files in there) are gone. Put back.
+$moved = $false; $why = ""
+for ($i = 0; $i -lt 60 -and -not $moved; $i++) { try { [IO.Directory]::Move($run, "$run-moved"); $moved = $true } catch { $why = " ($($_.Exception.InnerException.Message))"; Start-Sleep -Seconds 1 } }
+if ($moved) { $why = " after $i s"; [IO.Directory]::Move("$run-moved", $run) }
+$next = Get-RunFolder "next"
+$r2 = Invoke-Launch -Name "${prefix}next" -RunDir $next -Workload "echo x" -Mode "old-all"
+Add-Result "LO5" ($r.Code -ne 0 -and $rec.outcome -cne "ok" -and (Test-RefusedByLeftover $r2 $next $old)) `
+  "container outlives launcher and watchers: that run is not ok (outcome=$($rec.outcome)), the next launch is refused, container untouched. Known limit, not asserted: its run folder could be renamed=$moved$why"
+Remove-TestContainer $name
+Remove-DenyEntries $run
+}
 
 if (Test-Group 'gate') {
 # ── R4: gate path provenance and identity. All refused before any run folder exists. ──
@@ -206,7 +317,7 @@ if ($parentShort -ieq $parentLong) {
 
 $run = Get-RunFolder "no-test-only"
 $r = Invoke-Launch -Name "${prefix}nr" -RunDir $run -Workload "echo x" -NoTestOnly
-Add-Result "R4e" ($r.Code -ne 0 -and $r.Text -match 'no owner-approved gate root' -and -not (Test-Path $run)) "without -TestOnlyGate: refused, nothing created (exit $($r.Code))"
+Add-Result "R4e" ($r.Code -ne 0 -and $r.Text -match 'Only for tests' -and -not (Test-Path $run)) "without -TestOnlyGate a given gate path and a stopgap budget are refused, nothing created (exit $($r.Code))"
 
 # R4-d: no root is approved, so a caller must not be able to claim one, with or without -TestOnlyGate.
 $claimed = Join-Path $work "claimed-root"; New-Item -ItemType Directory -Path $claimed | Out-Null
@@ -301,8 +412,12 @@ Add-Result "QA3c" ($r.Code -ne 0 -and $rec.outcome -ceq "teardown_unconfirmed" -
   "stop and rm fail with a long workload: outcome=$($rec.outcome), teardown_confirmed=$($rec.teardown_confirmed), abandoned=$($rec.workload_abandoned), exit $($r.Code), $([int]$r.Seconds) s"
 Add-Result "QA3c-id" ($rec.container_id -match '\A[0-9a-f]{64}\z' -and $stillThere -ne $null) `
   "recovery identity kept in run.json and the container is reported still present (state: $stillThere), not claimed stopped"
+# T-120 R3: the launcher has ended, the container still runs on the snapshot.
+$p = Test-SnapshotStillProtected $run $name
+Add-Result "LK3" ($p.Ok -and $rec.snapshot_deny_kept -eq $true) "teardown unconfirmed, launcher gone: $($p.Text)"
 Remove-TestContainer $name
 Stop-RecordedWatchers $run
+Remove-DenyEntries $run
 
 # R1: the watchdog dies before the workload exec, stop and rm work -> watcher_died, container removed, bounded.
 $run = Get-RunFolder "kill-before-exec"; $name = "${prefix}kbe"
@@ -329,6 +444,13 @@ $r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "run-fai
 $rec = Read-Record $run
 Add-Result "R2a" ($r.Code -ne 0 -and $rec.outcome -ceq "container_run_failed" -and ($null -eq (Get-ContainerState $name))) `
   "partial create removed by its verified label -> outcome=$($rec.outcome), container left=$($null -ne (Get-ContainerState $name))"
+$partialDeny = Get-DenyCount $run
+# Control for LK4-LK6: when docker confirms that nothing is left, the deny entries go.
+$run = Get-RunFolder "run-refuse"; $name = "${prefix}rr"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "run-refuse"
+$rec = Read-Record $run
+Add-Result "LK7" ($partialDeny -eq 0 -and $rec.outcome -ceq "container_run_failed" -and $rec.snapshot_deny_kept -eq $false -and (Get-DenyCount $run) -eq 0) `
+  "partial container removed, or none created: deny entries left $partialDeny and $(Get-DenyCount $run) (outcome=$($rec.outcome))"
 }
 
 if (Test-Group 'hang-run') {
@@ -409,7 +531,16 @@ $left = Get-ContainerState $name
 Add-Result "R2c-2" ($r.Code -ne 0 -and $rec.outcome -ceq "ownership_unverified" -and $rec.container_id -eq $null -and (Test-ForeignIntact)) `
   "inspect fails -> outcome=$($rec.outcome), nothing claimed owned, unverified ids recorded=$(@($rec.unverified_container_ids).Count), foreign untouched"
 Add-Result "R2c-2b" ($null -ne $left) "our unverified container is left as it is (state: $left) for the operator to recover; it was not stopped"
-Remove-TestContainer $name
+$p = Test-SnapshotStillProtected $run $name
+Add-Result "LK4" ($p.Ok -and $rec.snapshot_deny_kept -eq $true) "every inspect fails: $($p.Text)"
+Remove-TestContainer $name; Remove-DenyEntries $run
+
+$run = Get-RunFolder "ps-fail"; $name = "${prefix}pf"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "ps-fail"
+$rec = Read-Record $run
+$p = Test-SnapshotStillProtected $run $name
+Add-Result "LK5" ($r.Code -ne 0 -and $rec.outcome -ceq "ownership_unverified" -and $p.Ok -and $rec.snapshot_deny_kept -eq $true) "the label lookup fails (outcome=$($rec.outcome)): $($p.Text)"
+Remove-TestContainer $name; Remove-DenyEntries $run
 
 # ── R2-c: docker run fails and the label lookup fails. Cleanup is recorded as unknown; nothing else is touched. ──
 $run = Get-RunFolder "label-fail"; $name = "${prefix}lf"
@@ -417,16 +548,114 @@ $r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "run-fai
 $rec = Read-Record $run
 Add-Result "R2c-3" ($r.Code -ne 0 -and $rec.outcome -ceq "container_run_failed" -and "$($rec.cleanup)" -match 'unknown' -and (Test-ForeignIntact)) `
   "label lookup fails -> outcome=$($rec.outcome), cleanup recorded as: $($rec.cleanup); foreign untouched"
-Remove-TestContainer $name
+$p = Test-SnapshotStillProtected $run $name
+Add-Result "LK6" ($p.Ok -and $rec.snapshot_deny_kept -eq $true) "docker run and the label lookup fail: $($p.Text)"
+Remove-TestContainer $name; Remove-DenyEntries $run
+}
+
+if (Test-Group 'lock') {
+# ── T-120 item 5: attempts to change the snapshot on the host during the workload fail, and the run is unaffected ──
+$run = Get-RunFolder "tamper"; $name = "${prefix}tp"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "cat README.txt data/input.csv data/notes.txt; ls -R" -Mode "exec-tamper"
+$rec = Read-Record $run
+$tries = @(Get-Content -LiteralPath ($run + ".tamper") -ErrorAction SilentlyContinue)
+$log = "$(Get-Content -LiteralPath (Join-Path $run "out\workload.log") -Raw -ErrorAction SilentlyContinue)"
+Add-Result "LK1" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $rec.snapshot_files_locked -eq 3 -and $tries.Count -eq 5 -and @($tries -like '* failed').Count -eq 5 -and
+    $log.StartsWith("harmless test input1,2,3notes") -and $log -notmatch 'sympy|numpy|tampered') `
+  "host-side rewrite, delete, rename and adds during the run: $($tries -join ', '); outcome=$($rec.outcome), files held=$($rec.snapshot_files_locked), exit $($r.Code)"
+$snapDir = Join-Path $run "snapshot"
+$deny = @(& icacls $snapDir | Where-Object { $_ -match 'DENY' })
+Add-Result "LK2" ($deny.Count -eq 0) "the deny entry is removed after the run"
+
+# ── R3-c: the same account removes the control and adds a file -> found by the check after the run ──
+$run = Get-RunFolder "unlock-add"; $name = "${prefix}ua"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "exec-unlock-add"
+$rec = Read-Record $run
+Add-Result "R3c" ($r.Code -ne 0 -and $rec.outcome -ceq "snapshot_changed") "control removed and a file added during the run -> outcome=$($rec.outcome), exit $($r.Code)"
+}
+
+if (Test-Group 'budget') {
+# ── T-120 item 3: the budget comes from a (fake) Study Manager ──
+$sm = Start-FakeSm @{ 7 = @{ Status = 200; Body = (New-FakeBudgetBody) }; 8 = @{ Status = 200; Body = (New-FakeBudgetBody @{ id = 8; budget_seconds = 5 }) }
+  9 = @{ Status = 200; Body = (New-FakeBudgetBody @{ id = 9 }) }; 10 = @{ Status = 500; Body = '{}' } }
+$ledger = Join-Path $work "claims"
+function Get-BudgetArgs([int]$Id, [int]$Exp = 11, [int]$Del = 3) {
+  return @("-BudgetSource", "study-manager", "-BudgetId", "$Id", "-ExperimentId", "$Exp", "-DelegationId", "$Del", "-StudyManagerUrl", $sm.Url, "-BudgetLedgerDir", $ledger)
+}
+try {
+  $run = Get-RunFolder "budget-ok"
+  $r = Invoke-Launch -Name "${prefix}ok" -RunDir $run -Workload "echo done" -BudgetArgs (Get-BudgetArgs 7)
+  $rec = Read-Record $run
+  $wdBudget = if (Test-Path "$run\watchdog.json") { (Get-Content "$run\watchdog.json" -Raw | ConvertFrom-Json).budget_sec }
+  Add-Result "BU1" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $rec.budget_seconds -eq 300 -and $wdBudget -eq 300 -and $rec.budget_source -ceq "study-manager" -and
+      $rec.budget_id -eq 7 -and $rec.experiment_id -eq 11 -and $rec.delegation_id -eq 3 -and (Test-Path "$ledger\budget-7.json")) `
+    "budget 7 read: outcome=$($rec.outcome), seconds in run.json=$($rec.budget_seconds), in the watchdog=$wdBudget, claimed=$(Test-Path "$ledger\budget-7.json")"
+
+  $bad = @(); $i = 0
+  foreach ($case in @(@{ A = (Get-BudgetArgs 7); P = 'already used' }, @{ A = (Get-BudgetArgs 9 12); P = 'node_id' }, @{ A = (Get-BudgetArgs 9 11 4); P = 'delegation_id' },
+      @{ A = (Get-BudgetArgs 10); P = 'HTTP 500' }, @{ A = (Get-BudgetArgs 99); P = 'HTTP 404' })) {
+    $run = Get-RunFolder "budget-bad-$((++$i))"
+    $r = Invoke-Launch -Name "${prefix}bad" -RunDir $run -Workload "echo x" -BudgetArgs $case.A
+    if ($r.Code -eq 0 -or (Test-Path $run) -or $r.Text -notmatch $case.P) { $bad += "case $i exit=$($r.Code)" }
+  }
+  Add-Result "BU2" ($bad.Count -eq 0 -and -not (Test-Path "$ledger\budget-9.json")) "used, other experiment, other delegation, unreadable, unknown: refused, nothing created or claimed $($bad -join '; ')"
+
+  $run = Get-RunFolder "budget-timeout"
+  $r = Invoke-Launch -Name "${prefix}to" -RunDir $run -Workload "sleep 300" -BudgetArgs (Get-BudgetArgs 8)
+  $rec = Read-Record $run
+  $wd = if (Test-Path "$run\watchdog.json") { Get-Content "$run\watchdog.json" -Raw | ConvertFrom-Json }
+  Add-Result "BU3" ($r.Code -ne 0 -and $rec.outcome -ceq "timeout" -and $wd.budget_sec -eq 5 -and ($null -eq (Get-ContainerState "${prefix}to"))) `
+    "a 5 s budget from the record stops the run (after the 60 s grace): outcome=$($rec.outcome), stop $($wd.stop_latency_sec) s after the deadline, container removed"
+  Add-Result "BU4" (@($sm.Requests | Where-Object { $_ -cnotmatch '\AGET /api/v1/runner/run-budgets/[0-9]+ ' }).Count -eq 0) "the launcher only made GET requests for budgets ($($sm.Requests.Count))"
+} finally { Stop-FakeSm $sm }
+}
+
+if (Test-Group 'operational') {
+# ── T-120 item 4: the operational path as a whole. A real administrator-owned gate folder needs elevation, so this runs a COPY
+# of the scripts with three things replaced: the fixed gate root, the Study Manager address, and the folder check (a stub).
+# It shows the wiring (gate from the root, provenance, budget, claim), NOT that a real folder passes the check. ──
+$sm = Start-FakeSm @{ 7 = @{ Status = 200; Body = (New-FakeBudgetBody) } }
+try {
+  $copyDir = Join-Path $work "copy\config-b"; New-Item -ItemType Directory -Path $copyDir | Out-Null
+  foreach ($n in $script:ConfigBGatedScripts) { Copy-Item -LiteralPath (Join-Path $here $n) -Destination (Join-Path $copyDir $n) }
+  $opRoot = Join-Path $work "op-root"; New-Item -ItemType Directory -Path $opRoot | Out-Null
+  $opLedger = Join-Path $work "op-claims"
+  $gr = [IO.File]::ReadAllText("$copyDir\gate-root.ps1"); $bu = [IO.File]::ReadAllText("$copyDir\budget.ps1")
+  $gr2 = $gr.Replace("'C:\ProgramData\multiagents-config-b'", "'$opRoot'") + "`nfunction Assert-ConfigBGateRoot([string]`$Root) { }`nfunction Assert-ConfigBClaimDir([string]`$Dir) { }`n"
+  $bu2 = $bu.Replace("'http://127.0.0.1:8100'", "'$($sm.Url)'") + "`nfunction Get-ConfigBBudgetLedgerDir { return '$opLedger' }`n"
+  if ($gr2 -notmatch [regex]::Escape($opRoot) -or $bu2 -match ':8100' -or $bu2 -notmatch [regex]::Escape($sm.Url)) { throw "the test copy was not changed as intended" }
+  [IO.File]::WriteAllText("$copyDir\gate-root.ps1", $gr2); [IO.File]::WriteAllText("$copyDir\budget.ps1", $bu2)
+  $g = Get-Content -LiteralPath $GatePath -Raw | ConvertFrom-Json -AsHashtable
+  $g.scripts = Get-ConfigBScriptHashes $copyDir
+  Write-ConfigBState (Join-Path $opRoot "gate.json") $g
+  $opImage = (& $realDocker images --no-trunc -q sandbox-base:local | Out-String).Trim()
+  $opNoImage = @("-BudgetSource", "study-manager", "-BudgetId", "7", "-ExperimentId", "11", "-DelegationId", "3")
+  $opArgs = $opNoImage + @("-ImageId", $opImage)
+  # Before OP1, with the budget still unused: only the missing image ID can be the reason.
+  $run = Get-RunFolder "operational-no-image"
+  $r = Invoke-Launch -Name "${prefix}ni" -RunDir $run -Workload "echo x" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opNoImage
+  Add-Result "OP3" ($r.Code -ne 0 -and -not (Test-Path $run) -and $r.Text -match 'needs -ImageId' -and -not (Test-Path "$opLedger\budget-7.json")) "without -ImageId: refused, nothing created, budget not claimed (exit $($r.Code))"
+  # T-120 F2: a leftover container refuses an operational launch too, with the budget still unused. OP1 is the control.
+  $old = New-Leftover "op-old" "running"
+  $run = Get-RunFolder "operational-leftover"
+  $r = Invoke-Launch -Name "${prefix}ol" -RunDir $run -Workload "echo x" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opArgs -Mode "old-all"
+  Add-Result "OP4" ((Test-RefusedByLeftover $r $run $old) -and -not (Test-Path "$opLedger\budget-7.json")) "a container of an earlier run: refused, nothing created, budget not claimed, container untouched (exit $($r.Code))"
+  Remove-TestContainer $old.Name
+  $run = Get-RunFolder "operational"
+  $r = Invoke-Launch -Name "${prefix}op" -RunDir $run -Workload "echo done" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opArgs
+  $rec = Read-Record $run
+  Add-Result "OP1" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $rec.gate_provenance -ceq "operational" -and $rec.gate -ceq (Join-Path $opRoot "gate.json") -and $rec.budget_id -eq 7 -and $rec.image_id -ceq $opImage -and (Test-Path "$opLedger\budget-7.json")) `
+    "copy with a stubbed folder check: outcome=$($rec.outcome), provenance=$($rec.gate_provenance), budget=$($rec.budget_id)"
+  # The unstubbed check on the same folder (owned by this account) refuses.
+  [IO.File]::WriteAllText("$copyDir\gate-root.ps1", $gr.Replace("'C:\ProgramData\multiagents-config-b'", "'$opRoot'"))
+  $g.scripts = Get-ConfigBScriptHashes $copyDir; Write-ConfigBState (Join-Path $opRoot "gate.json") $g
+  $run = Get-RunFolder "operational-real-check"
+  $r = Invoke-Launch -Name "${prefix}oc" -RunDir $run -Workload "echo x" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opArgs
+  Add-Result "OP2" ($r.Code -ne 0 -and -not (Test-Path $run) -and $r.Text -match 'Gate folder refused') "with the real check, a gate folder owned by this account is refused, nothing created (exit $($r.Code))"
+} finally { Stop-FakeSm $sm }
 }
 
 if (Test-Group 'run') {
-# ── R3-c: the snapshot is changed on the host during the workload -> snapshot_changed (detection) ──
-$run = Get-RunFolder "tamper"; $name = "${prefix}tp"
-$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "exec-tamper"
-$rec = Read-Record $run
-Add-Result "R3c" ($r.Code -ne 0 -and $rec.outcome -ceq "snapshot_changed") "host-side change during the run -> outcome=$($rec.outcome), exit $($r.Code)"
-
 # ── R5: run.json cannot be written after the workload -> launcher exits nonzero and says so ──
 $run = Get-RunFolder "readonly"; $name = "${prefix}ro"
 $r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "exec-readonly"
