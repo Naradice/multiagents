@@ -18,6 +18,7 @@ An operational launch is refused, with nothing created, unless all of these hold
 - The gate folder and `gate.json` are owned by Administrators or SYSTEM, only those two can write them, and the folder's inheritance is cut. No other account can rename, delete or take over anything on the way, up to `C:\`, and no part of the path is a link. The launcher is not elevated.
 - The gate holds the hash of every launch script (`$ConfigBGatedScripts` in `lib.ps1`), and the list is exactly that one.
 - Study Manager answers `GET /api/v1/runner/run-budgets/<id>` with that id, that experiment (`node_id`), that delegation, the 10 GB output cap, and a whole number of seconds. The seconds go to the watchdog.
+- No container of an earlier config B run exists on this PC, in any state, and docker could tell. This also holds for a test launch, so config B runs go one at a time. See "A container left over from an earlier run" below.
 - The budget number was not used before. Study Manager does not record use, so the launcher does: one file per number in `C:\ProgramData\multiagents-config-b\budget-claims`, created just before the container. There is one folder for all Windows accounts on the PC. Any user can create an entry; only administrators can change or delete one. The launcher checks these permissions. A claim is never returned, also when the run fails. If two launches race, the second stops with `budget_not_claimed` (its run folder stays, no container is created).
 
 ### Installing the gate (a person, elevated; again after any change to a launch script)
@@ -67,8 +68,32 @@ that could not be confirmed, or the launcher was stopped) they stay, still refus
 
 Limit: the entries protect the content of the run folder, not its place. When the launcher and both watchers have all ended and a
 container is still running, the run folder, or a folder above it, can be renamed and another put in its place; the container then
-sees the new one. While a watcher runs, the rename fails. Refusing it always would need deny entries on folders that other runs
-share. This falls under the limit below.
+sees the new one. This needs no intent: an ordinary rename or a cleanup is enough. While a watcher runs, the rename fails.
+Refusing it always would need deny entries on folders that other runs share.
+
+The owner accepted this failure mode (F2) on 2026-12-29 with a condition: "if a previous config B container remains, the next
+launch is refused, and results of runs without ok are not used". So:
+
+- `launch.ps1` refuses, before it claims a budget or creates anything, while any container with the label
+  `multiagents.config-b.run` exists, or if that lookup fails or does not answer. It never removes one. (Tests LO1-LO5, OP4.)
+- **Use results only when `launch.ps1` exited 0 and `run.json` says `outcome: ok`.** Anything else, a missing `run.json` or
+  one without an outcome included, is not a result. The launcher reports this; whoever reads the results has to apply it.
+
+The check is made once, at the start. Two launches started at the same moment can both pass it; start them one after another.
+
+### A container left over from an earlier run
+
+A person does this; no script does. First make sure that no launch is still working: a healthy run also refuses the next one.
+
+1. List them: `docker ps -a --no-trunc --filter label=multiagents.config-b.run --format "{{.ID}} {{.Names}} {{.Status}} {{.Labels}}"`
+2. Find the run folder whose `run.json` has the same `run_label`. `container_id` may be empty there if the run broke off early.
+   If no `run.json` matches, ask who started it before touching it.
+3. Do not use that run's `/out`, whatever it holds. Copy `run.json` and the logs if the cause is to be looked into.
+4. Stop and remove that one container by its ID: `docker stop <id>`, then `docker rm <id>`. If docker does not answer, restart
+   Docker Desktop first (this stops every container on the PC) and list again.
+5. Repeat step 1. It must print nothing.
+6. Remove the deny entries (the two `icacls` commands above) and then, if wanted, the run folder.
+7. Launch again with a new run folder and a new budget number: a number that was claimed is not returned.
 
 ### What this does not protect against
 
@@ -82,7 +107,7 @@ A program running as the same Windows account can edit the launcher, remove the 
 | `snapshot.ps1` | §3.2 4b: derives the approved list from the approved commit's git tree (allowed folder only, raw-byte sha256 via `git cat-file`), reads the snapshot folder, and fails closed on any extra, missing or changed file or folder, any reparse point, any non-regular tree entry (symlink, submodule), or an excluded name (`holdout`, `credential`). Writes nothing |
 | `snapshot-check.ps1` | the separate, read-only checker process for 4b (exit 0 = PASS, 1 = FAIL). `self-check.ps1` runs it as a child process |
 | `snapshot-copy.ps1` | the builder step for 4b: validates the approved tree, writes the raw blob bytes of the allowed folder into a NEW snapshot folder, runs the full check, and removes the folder if anything fails. Refuses an existing folder |
-| `launch.ps1` | the config B launcher (the only entry point; `run.ps1` is unchanged). Order: refuse (no folder created) unless the gate is open (and, without `-TestOnlyGate`, in the approved folder), the budget is readable and unused, the inputs are valid, and the gate path has no reparse point in its chain and is not inside the run folder → create the run folder exclusively → snapshot copy → snapshot lock → budget claim → held container, created with a per-run label that is written to `run.json` first; every later call uses the container ID, accepted only if its label and name match → watchdog (deadline from the container's own start time, design §1.2; waits for its first state) → output watcher (waits) → self-check (any failure: the workload does not run) → workload in its own process, stdout and stderr redirected into `/out/workload.log` (never into the host or `run.json`); both watchers must stay alive while it runs (a death stops the container), and the launcher has its own deadline (the watchdog's plus 60 s) for a watcher that is alive but stuck → teardown by ID with bounded retries, confirmed by a state query showing missing → snapshot re-check after the run → `run.json`. Success needs: teardown confirmed, both watchers exited with code 0 in status `exited`, snapshot unchanged, workload exit 0. |
+| `launch.ps1` | the config B launcher (the only entry point; `run.ps1` is unchanged). Order: refuse (no folder created) unless the gate is open (and, without `-TestOnlyGate`, in the approved folder), no container of an earlier run exists, the budget is readable and unused, the inputs are valid, and the gate path has no reparse point in its chain and is not inside the run folder → create the run folder exclusively → snapshot copy → snapshot lock → budget claim → held container, created with a per-run label that is written to `run.json` first; every later call uses the container ID, accepted only if its label and name match → watchdog (deadline from the container's own start time, design §1.2; waits for its first state) → output watcher (waits) → self-check (any failure: the workload does not run) → workload in its own process, stdout and stderr redirected into `/out/workload.log` (never into the host or `run.json`); both watchers must stay alive while it runs (a death stops the container), and the launcher has its own deadline (the watchdog's plus 60 s) for a watcher that is alive but stuck → teardown by ID with bounded retries, confirmed by a state query showing missing → snapshot re-check after the run → `run.json`. Success needs: teardown confirmed, both watchers exited with code 0 in status `exited`, snapshot unchanged, workload exit 0. |
 | `gate-root.ps1` | the approved gate folder and the check of its place, owner and permissions. Read only |
 | `gate-admin.ps1` | for a person, elevated: creates the gate folder and installs a gate record |
 | `budget.ps1` | reads one run budget from Study Manager (GET only) and claims its number |
@@ -92,7 +117,7 @@ A program running as the same Windows account can edit the launcher, remove the 
 | `workload-exec.ps1` | runs the workload's `docker exec` in its own process, so the launcher can bound and kill it |
 | `image/`, `build-image.ps1` | the config B image for MDE's verification code: `python:3.13-slim-trixie` pinned by digest, MDE's four packages installed with `--require-hashes` into the system site-packages, `curl` for the probe, user `agent`, no coding-agent CLI. `build-image.ps1` prints the image ID; `launch.ps1 -ImageId <id>` runs it. An operational launch requires it. In a test without it the image is `sandbox-base:local`. `run.json` records `image_ref`; with `-ImageId` also `image_id` and `python_version` (asked inside the container before the workload), and a run without them does not start the workload. Without `-ImageId` both are `null` and no extra docker call is made |
 | `mde-acceptance.ps1`, `mde-acceptance.py` | MDE's acceptance on one image ID (below) |
-| `launch.tests.ps1` | the launcher tests (Docker needed), one check per hole and review item. Fault injection uses a `docker` shim on PATH for the launcher only, changing one thing and only for the workload's own exec: `rm-fail` (teardown), `run-fail` (partial create), `exec-tamper`, `exec-unlock-add` (host-side snapshot changes), `exec-readonly` (run record cannot be written), `hang-*` (docker calls that never answer). Skipped checks are counted separately from passed ones. `-Group` runs one independent part; groups can run at the same time. Also: a watcher killed during the workload, a foreign container with the same name, a junction gate path, a junction snapshot path |
+| `launch.tests.ps1` | the launcher tests (Docker needed), one check per hole and review item. Fault injection uses a `docker` shim on PATH for the launcher only, changing one thing and only for the workload's own exec: `rm-fail` (teardown), `run-fail` (partial create), `exec-tamper`, `exec-unlock-add` (host-side snapshot changes), `exec-readonly` (run record cannot be written), `hang-*` (docker calls that never answer), `old-*` (the check for containers of earlier runs). The shim also hides other groups' containers from that check, so groups can run together; `launch.ps1` has no switch for it. Skipped checks are counted separately from passed ones. `-Group` runs one independent part; groups can run at the same time. Also: a watcher killed during the workload, a foreign container with the same name, a junction gate path, a junction snapshot path |
 | `snapshot.tests.ps1` | 4b tests, no Docker: accepts the exact snapshot, rejects each kind of bad snapshot and bad approved tree, checks the checker's exit codes and that it writes nothing |
 | `watchdog.ps1` | §1: stops the container at `StartedAt + BudgetSeconds + GraceSeconds` (`docker stop -t 3`, `docker rm`); keeps stopping until the container is confirmed missing (a failed stop or rm is retried, status `stop_unconfirmed`); exit 124 only when confirmed gone; exit 0 when the container exited on its own. A failed state write after the start is logged and does not end the watch; the first state write must succeed before the watch starts |
 | `output-watch.ps1` | §2: 2 s poll of the `/out` folder; the size is read before the container state, and once more after it is gone; over `-CapBytes` it stops the container and retries until it is confirmed missing; then writes `OUTPUT_LIMIT_EXCEEDED.txt` and exits 3 |
@@ -122,7 +147,8 @@ It takes only the reviewed MDE commit and script hashes pinned in `mde-acceptanc
 running any of it. It runs MDE's two allowlisted scripts through `launch.ps1`, so under the config B limits, then compares
 their full output with the same calls made by the reference Python outside the container (these reviewed scripts only:
 this is not a way to run generated code on the host). `mde-acceptance.tests.ps1 -MdeRepo <checkout> -WorkDir <new folder>`
-tests the refusals (no Docker). `mde-acceptance.py` is only the caller: it stands in for `study_runtime` and
+tests the refusals (no Docker). Its runs go through `launch.ps1` without a shim, so do not run it beside other config B runs or
+the launch tests. `mde-acceptance.py` is only the caller: it stands in for `study_runtime` and
 holds the typed inputs. No other code is run.
 
 ## Controls and the test that catches their removal

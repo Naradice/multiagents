@@ -10,6 +10,8 @@
            cannot be given, and -ImageId must be. Recorded as gate_provenance "operational". Refused when elevated.
          test (-TestOnlyGate): -GatePath is given; the budget is -BudgetSeconds (stopgap-test) or a Study Manager that the
            test names. Recorded as "test-only".
+       Both: refuse while any container of an earlier config B run exists on this PC, in any state, or if docker cannot
+       tell. It is never removed here (README, "A container left over from an earlier run").
     2. Refuse if the run folder's parent chain has a reparse point; create the run folder exclusively; write run.json.
     3. Copy the approved folder into the snapshot folder (snapshot-copy.ps1, raw blob bytes), then lock it until the
        check after the run (snapshot-lock.ps1). The self-check compares the locked content with the commit. Then claim
@@ -245,6 +247,10 @@ $gateProvenance = if ($TestOnlyGate) { "test-only" } else { "operational" }
 $null = Assert-ConfigBGate -GatePath $gateFull   # throws unless 6b and 7b passed on the current code
 $info = Invoke-BoundedDocker @("info", "--format", "{{.ServerVersion}}")
 if ($info.ExitCode -ne 0) { throw "Docker does not answer ($(Get-ExitText $info)). Nothing was created." }
+# A container of an earlier run, in any state, refuses this one (the owner's condition for F2, 2026-12-29). Never removed here.
+$old = Invoke-BoundedDocker @("ps", "-a", "--no-trunc", "--filter", "label=multiagents.config-b.run", "--format", "{{.ID}} {{.Names}} ({{.Status}})")
+if ($old.ExitCode -ne 0) { throw "Could not check for containers of earlier config B runs ($(Get-ExitText $old)). Nothing was created." }
+if ($old.Out.Trim()) { throw "A container of an earlier config B run still exists: $(@($old.Out.Trim() -split '\r?\n') -join '; '). Nothing was created and it was not touched. See README, 'A container left over from an earlier run'." }
 if ($useImageId) {
   $img = Invoke-BoundedDocker @("image", "inspect", "-f", "{{.Id}}", $ImageId)
   if ($img.ExitCode -ne 0 -or $img.Out.Trim() -cne $ImageId) { throw "No local image with ID $ImageId ($(Get-ExitText $img)). Nothing was created." }

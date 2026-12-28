@@ -12,6 +12,8 @@
     inspect-fail            every `docker inspect` fails                         (R2-c)
     run-fail-ps-fail        `docker run` fails, and the label lookup fails       (R2-c)
     ps-fail                 only the label lookup fails                          (T-120 QA F1)
+    old-fail, old-hang      the check for containers of earlier runs fails, or never answers  (T-120 F2)
+    old-all                 that check is not filtered (see below)               (T-120 F2)
     run-refuse              `docker run` fails and creates nothing               (T-120 QA F1, control)
     hang-info               `docker info` never answers                          (R1/QA3-d)
     hang-run                `docker run` creates ours, then never answers        (R1/QA3-d)
@@ -22,8 +24,10 @@
     exec-unlock-add         removes the deny entry (same account), then adds a file  (R3: detection after the run)
     exec-readonly           makes run.json read-only during the workload          (R5)
   Modes that act on the workload only do so for the workload's own exec (its command line contains workload.log).
-  Every container the tests start has the name prefix sandbox-cfgb-rev-<group>-. The foreign container is named <prefix>foreign.
-  -Group runs one independent part. Groups can run at the same time, each with its own -WorkDir.
+  Every container the tests start has the name prefix sandbox-cfgb-rev-<group>-<6 hex, new each time>-. The foreign container is named <prefix>foreign.
+  -Group runs one independent part. Groups can run at the same time, each with its own -WorkDir: the launcher refuses while any
+  config B run container exists on the PC, so the shim hides those of other groups and of real runs (names without this group's
+  prefix) from that one check. launch.ps1 has no switch for this. Mode old-all shows the launcher everything.
     image-mismatch          the inspect of the created container's image reports another image (T-120)
     image-inspect-fail      that inspect fails
     pyver-fail              the in-container Python version query fails
@@ -33,7 +37,7 @@
 param(
   [Parameter(Mandatory)][string]$GatePath,
   [Parameter(Mandatory)][string]$WorkDir,
-  [ValidateSet('all', 'gate', 'image', 'run', 'lock', 'budget', 'operational', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check')][string]$Group = 'all'
+  [ValidateSet('all', 'gate', 'image', 'run', 'lock', 'budget', 'operational', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check', 'leftover')][string]$Group = 'all'
 )
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
@@ -43,7 +47,7 @@ $here = $PSScriptRoot
 $launch = Join-Path $here "launch.ps1"
 $copy = Join-Path $here "snapshot-copy.ps1"
 $realDocker = @((Get-Command docker -CommandType Application).Source)[0]   # first match only (docker.exe)
-$prefix = "sandbox-cfgb-rev-$Group-"
+$prefix = "sandbox-cfgb-rev-$Group-$([guid]::NewGuid().ToString("N").Substring(0, 6))-"   # own names per run: another test run on the PC is never touched
 function Test-Group([string]$G) { return ($Group -ceq 'all') -or ($Group -ceq $G) }
 $work = Get-ConfigBFullPath $WorkDir
 New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
@@ -84,6 +88,15 @@ New-Item -ItemType Directory -Path $shimDir | Out-Null
 if (`$mode -match 'stop-rm-fail' -and (`$cmd -eq 'stop' -or `$cmd -eq 'rm')) { exit 1 }
 if (`$mode -eq 'rm-fail' -and `$cmd -eq 'rm') { exit 1 }
 if ((`$mode -eq 'run-fail' -or `$mode -eq 'run-fail-ps-fail') -and `$cmd -eq 'run') { `$null = & `$real @args 2>&1; exit 1 }
+# Two different lookups: containers of any earlier run (label key only), and this run's own container (label=<guid>).
+`$isOld = `$cmd -eq 'ps' -and `$args -ccontains 'label=multiagents.config-b.run'
+if (`$mode -eq 'old-fail' -and `$isOld) { exit 1 }
+if (`$mode -eq 'old-hang' -and `$isOld) { Start-Sleep -Seconds 3600 }
+if (`$isOld -and `$mode -ne 'old-all') {
+  `$rows = @(& `$real @args); `$code = `$LASTEXITCODE
+  `$rows | Where-Object { `$_ -clike '* $prefix*' }
+  exit `$code
+}
 if (`$mode -in @('run-fail-ps-fail', 'ps-fail') -and `$cmd -eq 'ps') { exit 1 }
 if (`$mode -eq 'run-refuse' -and `$cmd -eq 'run') { exit 125 }
 if (`$mode -eq 'run-foreign-id' -and `$cmd -eq 'run') { `$null = & `$real @args 2>&1; Write-Output `$env:CFGB_FOREIGN_ID; exit 0 }
@@ -208,6 +221,69 @@ $foreignName = "${prefix}foreign"
 & $realDocker start $foreignName | Out-Null
 $foreignId = (& $realDocker inspect -f '{{.Id}}' $foreignName | Out-String).Trim()
 function Test-ForeignIntact { return ((Get-ContainerState $foreignName) -ceq "running") -and ((& $realDocker inspect -f '{{.Id}}' $foreignName | Out-String).Trim() -ceq $foreignId) }
+
+# T-120 F2: a stand-in for the container of an earlier run (the run label, no config B limits), in the given state.
+function New-Leftover([string]$Tag, [string]$State) {
+  $n = "$prefix$Tag"
+  & $realDocker create --name $n --label "multiagents.config-b.run=$([guid]::NewGuid().ToString())" sandbox-base:local sleep 3000 | Out-Null
+  if ($State -cne 'created') { & $realDocker start $n | Out-Null }
+  if ($State -ceq 'exited') { & $realDocker kill $n | Out-Null }
+  if ($State -ceq 'paused') { & $realDocker pause $n | Out-Null }
+  if ((Get-ContainerState $n) -cne $State) { throw "test container '$n' is not $State" }
+  return [pscustomobject]@{ Name = $n; State = $State; Id = (& $realDocker inspect -f '{{.Id}}' $n | Out-String).Trim() }
+}
+# The console wraps long error lines, so the text is compared without white space and wrap marks.
+function Test-RefusedByLeftover($R, [string]$RunDir, $Old) {
+  $same = (Get-ContainerState $Old.Name) -ceq $Old.State -and (& $realDocker inspect -f '{{.Id}}' $Old.Name | Out-String).Trim() -ceq $Old.Id
+  $flat = $R.Text -replace '\x1b\[[0-9;]*m', '' -replace '[\s|]', ''
+  return $R.Code -ne 0 -and -not (Test-Path $RunDir) -and $same -and $flat.Contains('AcontainerofanearlierconfigBrunstillexists') -and $flat.Contains($Old.Name)
+}
+
+if (Test-Group 'leftover') {
+# ── T-120 F2, the owner's condition: while a container of an earlier run exists, or docker cannot tell, no new run starts. ──
+$sm = Start-FakeSm @{ 7 = @{ Status = 200; Body = (New-FakeBudgetBody) } }
+try {
+  $ledger = Join-Path $work "claims"; New-Item -ItemType Directory -Path $ledger | Out-Null
+  $claim = Join-Path $ledger "budget-7.json"
+  $b7 = @("-BudgetSource", "study-manager", "-BudgetId", "7", "-ExperimentId", "11", "-DelegationId", "3", "-StudyManagerUrl", $sm.Url, "-BudgetLedgerDir", $ledger)
+  $bad = @()
+  foreach ($state in @("running", "paused", "exited", "created")) {
+    $old = New-Leftover "old-$state" $state; $run = Get-RunFolder "old-$state"
+    $r = Invoke-Launch -Name "${prefix}n-$state" -RunDir $run -Workload "echo x" -BudgetArgs $b7 -Mode "old-all"
+    if (-not (Test-RefusedByLeftover $r $run $old) -or (Test-Path $claim)) { $bad += "$state (exit $($r.Code))" }
+    Remove-TestContainer $old.Name
+  }
+  Add-Result "LO1" ($bad.Count -eq 0) "a container of an earlier run, running, paused, exited or only created: refused and named, no run folder, budget not claimed, container untouched $($bad -join '; ')"
+  foreach ($c in @(@("LO2", "old-fail", "exit1"), @("LO3", "old-hang", "timeout"))) {
+    $run = Get-RunFolder $c[1]
+    $r = Invoke-Launch -Name "${prefix}$($c[1])" -RunDir $run -Workload "echo x" -BudgetArgs $b7 -Mode $c[1]
+    Add-Result $c[0] ($r.Code -ne 0 -and -not (Test-Path $run) -and -not (Test-Path $claim) -and $r.Text -match 'Could not check for containers' -and $r.Seconds -lt 90) `
+      "$($c[1]): refused, no run folder, budget not claimed (exit $($r.Code), $([int]$r.Seconds) s)"
+  }
+  # Control: the same launch works once nothing is left.
+  $run = Get-RunFolder "after-removal"
+  $r = Invoke-Launch -Name "${prefix}after" -RunDir $run -Workload "echo done" -BudgetArgs $b7
+  $rec = Read-Record $run
+  Add-Result "LO4" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and (Test-Path $claim)) "after the containers were removed by hand, the same launch runs: outcome=$($rec.outcome)"
+} finally { Stop-FakeSm $sm }
+
+# The accepted state itself: a real run whose container outlives the launcher and both watchers.
+$run = Get-RunFolder "outlived"; $name = "${prefix}outlived"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "sleep 60" -Mode "stop-rm-fail+kill-wd"
+$rec = Read-Record $run
+Stop-RecordedWatchers $run
+$old = [pscustomobject]@{ Name = $name; State = "running"; Id = $rec.container_id }
+# F2 itself: the run folder can be renamed once the killed watchers and the abandoned docker exec (60 s, it holds log files in there) are gone. Put back.
+$moved = $false; $why = ""
+for ($i = 0; $i -lt 60 -and -not $moved; $i++) { try { [IO.Directory]::Move($run, "$run-moved"); $moved = $true } catch { $why = " ($($_.Exception.InnerException.Message))"; Start-Sleep -Seconds 1 } }
+if ($moved) { $why = " after $i s"; [IO.Directory]::Move("$run-moved", $run) }
+$next = Get-RunFolder "next"
+$r2 = Invoke-Launch -Name "${prefix}next" -RunDir $next -Workload "echo x" -Mode "old-all"
+Add-Result "LO5" ($r.Code -ne 0 -and $rec.outcome -cne "ok" -and (Test-RefusedByLeftover $r2 $next $old)) `
+  "container outlives launcher and watchers: that run is not ok (outcome=$($rec.outcome)), the next launch is refused, container untouched. Known limit, not asserted: its run folder could be renamed=$moved$why"
+Remove-TestContainer $name
+Remove-DenyEntries $run
+}
 
 if (Test-Group 'gate') {
 # ── R4: gate path provenance and identity. All refused before any run folder exists. ──
@@ -559,6 +635,12 @@ try {
   $run = Get-RunFolder "operational-no-image"
   $r = Invoke-Launch -Name "${prefix}ni" -RunDir $run -Workload "echo x" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opNoImage
   Add-Result "OP3" ($r.Code -ne 0 -and -not (Test-Path $run) -and $r.Text -match 'needs -ImageId' -and -not (Test-Path "$opLedger\budget-7.json")) "without -ImageId: refused, nothing created, budget not claimed (exit $($r.Code))"
+  # T-120 F2: a leftover container refuses an operational launch too, with the budget still unused. OP1 is the control.
+  $old = New-Leftover "op-old" "running"
+  $run = Get-RunFolder "operational-leftover"
+  $r = Invoke-Launch -Name "${prefix}ol" -RunDir $run -Workload "echo x" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opArgs -Mode "old-all"
+  Add-Result "OP4" ((Test-RefusedByLeftover $r $run $old) -and -not (Test-Path "$opLedger\budget-7.json")) "a container of an earlier run: refused, nothing created, budget not claimed, container untouched (exit $($r.Code))"
+  Remove-TestContainer $old.Name
   $run = Get-RunFolder "operational"
   $r = Invoke-Launch -Name "${prefix}op" -RunDir $run -Workload "echo done" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opArgs
   $rec = Read-Record $run
