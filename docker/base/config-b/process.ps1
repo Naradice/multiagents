@@ -1,5 +1,5 @@
 # Config B: process helpers for launch.ps1 and its tests (argument quoting, bounded child processes).
-# Not in lib.ps1 on purpose: lib.ps1 is hashed by the first-use gate, and the watchers do not use these.
+# Not in lib.ps1: the watchers do not use these. The gate hashes this file like every other launch script.
 # Dot-source: . (Join-Path $PSScriptRoot "process.ps1")
 
 # One command-line string for Start-Process -ArgumentList, which joins its values without quoting them. Each value is

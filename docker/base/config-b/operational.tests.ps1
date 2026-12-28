@@ -1,0 +1,215 @@
+<#
+.SYNOPSIS
+  Tests without Docker for T-120 items 3-5: the gate folder rules, the Study Manager budget, the snapshot lock.
+    pwsh -NoProfile -File docker/base/config-b/operational.tests.ps1
+  Uses temp folders and a fake Study Manager only. Creates nothing in ProgramData and needs no elevation.
+  Not covered here: a real, administrator-owned gate folder (it needs elevation). Its rules are tested on permission
+  texts, and on real folders for the refusals.
+#>
+$ErrorActionPreference = "Stop"
+foreach ($f in 'lib', 'snapshot', 'process', 'gate-root', 'budget', 'snapshot-lock', 'fake-sm') { . (Join-Path $PSScriptRoot "$f.ps1") }
+$work = Join-Path ([IO.Path]::GetTempPath()) "cfgb-op-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $work | Out-Null
+$script:passed = 0; $script:failed = 0
+function Check([string]$Name, [scriptblock]$Body) {
+  try { & $Body; $script:passed++; Write-Host "ok   $Name" } catch { $script:failed++; Write-Host "FAIL $Name :: $($_.Exception.Message)" }
+}
+function Assert-True($Cond, [string]$Msg) { if (-not $Cond) { throw $Msg } }
+function Assert-Throws([scriptblock]$Body, [string]$Pattern) {
+  try { $null = & $Body } catch { if ($_.Exception.Message -notmatch $Pattern) { throw "threw '$($_.Exception.Message)', expected /$Pattern/" }; return }
+  throw "did not throw (expected /$Pattern/)"
+}
+
+# ── Item 4: the gate folder ──
+$good = 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+function Get-FolderProblems([string]$Sddl) { return , @(Get-ConfigBAclProblems -Sddl $Sddl -Mask $script:GateWriteMask -TrustedSids $script:GateTrustedSids -RequireProtected) }
+
+Check "G1: the permissions that gate-admin.ps1 sets are accepted, and it sets exactly these" {
+  Assert-True ((Get-FolderProblems $good).Count -eq 0) "problems: $((Get-FolderProblems $good) -join '; ')"
+  Assert-True ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'gate-admin.ps1')).Contains("'$good'")) "gate-admin.ps1 uses other permissions"
+}
+Check "G2: each single way to write is refused, whoever it is granted to" {
+  foreach ($r in '0x2', '0x4', '0x10', '0x40', '0x100', '0x10000', '0x40000', '0x80000', 'GA', 'GW', 'FA') {
+    foreach ($who in $me, 'BU', 'WD', 'AU', 'CO', 'OW') {
+      Assert-True ((Get-FolderProblems "$good(A;;$r;;;$who)").Count -eq 1) "$r for $who was accepted"
+    }
+  }
+}
+Check "G3: owner = current user, inheritance not cut, no owner, no access list, unknown entry kind: refused" {
+  Assert-True ("$(Get-FolderProblems $good.Replace('O:BA', "O:$me"))" -match 'owner is') "owner"
+  Assert-True ("$(Get-FolderProblems $good.Replace('D:P', 'D:'))" -match 'inheritance is not cut') "inheritance"
+  Assert-True ("$(Get-FolderProblems $good.Replace('O:BA', ''))" -match 'no owner') "no owner"
+  Assert-True ("$(Get-FolderProblems 'O:BAG:BA')" -match 'no access list') "no DACL"
+  Assert-True ("$(Get-FolderProblems "$good(XA;;0x1;;;BU;(@USER.x==1))")" -match 'unknown kind') "conditional entry"
+}
+Check "G4: the parent rule accepts today's C:\ProgramData and refuses delete-child for Users" {
+  $p = { param($s) , @(Get-ConfigBAclProblems -Sddl $s -Mask $script:GateParentMask -TrustedSids $script:GateParentTrustedSids -IgnoreInheritOnly) }
+  $real = Get-ConfigBSddl 'C:\ProgramData'
+  Assert-True ((& $p $real).Count -eq 0) "ProgramData: $((& $p $real) -join '; ')"
+  Assert-True ((& $p "$real(A;;0x40;;;BU)").Count -eq 1) "delete-child was accepted"
+}
+Check "G5: real temp folders made by the current user are refused (plain, and with the entries right but the owner wrong)" {
+  $d = Join-Path $work "gate"; New-Item -ItemType Directory -Path $d | Out-Null
+  Assert-Throws { Assert-ConfigBGateRoot (Join-Path $work 'none') } 'does not exist'
+  Assert-Throws { Assert-ConfigBGateRoot $d } 'no gate\.json'
+  Set-Content -LiteralPath "$d\gate.json" -Value '{}'
+  Assert-Throws { Assert-ConfigBGateRoot $d } 'folder: permissions are inherited'
+  $sec = [Security.AccessControl.DirectorySecurity]::new(); $sec.SetSecurityDescriptorSddlForm("D:P(A;OICI;0x1200a9;;;BU)(A;OICI;FA;;;SY)", 'Access')
+  [IO.FileSystemAclExtensions]::SetAccessControl([IO.DirectoryInfo]::new($d), $sec)
+  try { Assert-Throws { Assert-ConfigBGateRoot $d } "folder: owner is $me" }
+  finally { & icacls $d /reset /T /Q | Out-Null }
+  $j = Join-Path $work "gate-link"; & cmd /c mklink /J "$j" "$d" | Out-Null
+  Assert-Throws { Assert-ConfigBGateRoot $j } 'reparse point'
+}
+Check "G6: gate-admin.ps1 refuses without elevation and creates nothing" {
+  if (Test-ConfigBElevated) { throw "run these tests without elevation" }
+  $was = Test-Path -LiteralPath $script:ConfigBGateRoot
+  $r = Invoke-Bounded "pwsh" @("-NoProfile", "-File", (Join-Path $PSScriptRoot 'gate-admin.ps1'), "-GateFile", "$work\none.json", "-Sha256", ("0" * 64)) 60
+  Assert-True ($r.ExitCode -ne 0 -and "$($r.Out)$($r.Err)" -match 'elevated' -and (Test-Path -LiteralPath $script:ConfigBGateRoot) -eq $was) "exit $($r.ExitCode)"
+}
+
+# ── Item 3: the budget ──
+$answers = @{
+  7 = @{ Status = 200; Body = (New-FakeBudgetBody) }
+  8 = @{ Status = 200; Body = 'not json' }
+  9 = @{ Status = 500; Body = (New-FakeBudgetBody @{ id = 9 }) }
+  10 = @{ Status = 200; Body = (New-FakeBudgetBody @{ id = 10 }); DelaySeconds = 6 }
+  12 = @{ Status = 302; Body = (New-FakeBudgetBody @{ id = 12 }) }
+}
+$n = 100; $variants = [ordered]@{}
+foreach ($v in @(@{ id = 1 }, @{ node_id = 12 }, @{ delegation_id = 4 }, @{ output_cap_bytes = 1 }, @{ node_id = "11" }, @{ delegation_id = '(absent)' }, @{ budget_seconds = 0 },
+    @{ budget_seconds = -5 }, @{ budget_seconds = "300" }, @{ budget_seconds = 300.5 }, @{ budget_seconds = $true }, @{ budget_seconds = 10000001 }, @{ budget_seconds = '(absent)' })) {
+  $n++; $c = @{ id = $n }; foreach ($k in $v.Keys) { $c[$k] = $v[$k] }
+  $answers[$n] = @{ Status = 200; Body = (New-FakeBudgetBody $c) }; $variants[[object]$n] = ($v | ConvertTo-Json -Compress)
+}
+$sm = Start-FakeSm $answers
+$read = { param($id, $e = 11, $d = 3) Read-ConfigBRunBudget -BaseUrl $sm.Url -BudgetId $id -ExperimentId $e -DelegationId $d -TimeoutSeconds 3 }
+try {
+  Check "B1: a matching record gives its seconds" { $b = & $read 7; Assert-True ($b.Seconds -eq 300 -and $b.Seconds -is [int]) "got $($b.Seconds)" }
+  Check "B2: another experiment or delegation is refused" {
+    Assert-Throws { & $read 7 12 } "node_id is '11', expected 12"; Assert-Throws { & $read 7 11 4 } "delegation_id is '3', expected 4"
+  }
+  Check "B3: not found, not JSON, HTTP 500, a redirect, no answer in time, nobody listening: refused" {
+    Assert-Throws { & $read 99 } 'HTTP 404'; Assert-Throws { & $read 8 } 'not JSON'; Assert-Throws { & $read 9 } 'HTTP 500'; Assert-Throws { & $read 12 } 'HTTP 302'
+    Assert-Throws { & $read 10 } 'could not be read'
+    Assert-Throws { Read-ConfigBRunBudget -BaseUrl 'http://127.0.0.1:1' -BudgetId 7 -ExperimentId 11 -DelegationId 3 } 'could not be read'
+  }
+  Check "B4: every record with one wrong, missing or mistyped number is refused ($($variants.Count) records)" {
+    foreach ($id in $variants.Keys) { try { Assert-Throws { & $read $id } 'refused' } catch { throw "$($variants[[object]$id]): $($_.Exception.Message)" } }
+  }
+} finally { Stop-FakeSm $sm }
+Check "B5: an address other than loopback is refused" {
+  foreach ($u in 'http://example.com:8100', 'http://127.0.0.1:8100@example.com:80', 'https://127.0.0.1:8100', "http://127.0.0.1:8100`n") {
+    Assert-Throws { Read-ConfigBRunBudget -BaseUrl $u -BudgetId 7 -ExperimentId 11 -DelegationId 3 } 'must be http'
+  }
+}
+Check "B6: a budget number can be claimed once; of 8 at the same time exactly one succeeds; an unusable folder is refused" {
+  $l = Join-Path $work "claims"
+  New-ConfigBBudgetClaim $l 7 @{ a = 1 }
+  Assert-Throws { New-ConfigBBudgetClaim $l 7 @{ a = 2 } } 'already used'
+  New-ConfigBBudgetClaim $l 8 @{ a = 1 }
+  $ok = @(1..8 | ForEach-Object -ThrottleLimit 8 -Parallel {
+    . (Join-Path $using:PSScriptRoot 'lib.ps1'); . (Join-Path $using:PSScriptRoot 'budget.ps1')
+    try { New-ConfigBBudgetClaim $using:l 9 @{ a = $_ }; 1 } catch { } }).Count
+  Assert-True ($ok -eq 1) "$ok of 8 claimed it"
+  Set-Content -LiteralPath "$work\afile" -Value x
+  Assert-Throws { New-ConfigBBudgetClaim "$work\afile" 7 @{} } 'could not be claimed'
+}
+
+# ── launch.ps1's own refusals (it runs as a process; nothing is created) ──
+function Invoke-Refused([string[]]$More, [string]$Pattern) {
+  $run = Join-Path $work "run-$([guid]::NewGuid().ToString('N'))"
+  $r = Invoke-Bounded "pwsh" (@("-NoProfile", "-File", (Join-Path $PSScriptRoot 'launch.ps1'), "-Name", "sandbox-cfgb-test-op", "-RepoDir", $work,
+    "-ApprovedCommit", ("a" * 40), "-AllowedFolder", "work", "-RunDir", $run, "-Workload", "echo x") + $More) 90
+  $text = "$($r.Out)$($r.Err)" -replace '\e\[[0-9;]*m', '' -replace '\s*\r?\n\s*\|?\s*', ' '
+  Assert-True ($r.ExitCode -ne 0 -and -not (Test-Path -LiteralPath $run) -and $text -match $Pattern) "exit $($r.ExitCode), run folder=$(Test-Path -LiteralPath $run), expected /$Pattern/: $text"
+}
+$ids = @("-BudgetSource", "study-manager", "-BudgetId", "7", "-ExperimentId", "11", "-DelegationId", "3")
+Check "L1: an operational launch refuses every test-only input" {
+  Invoke-Refused @("-BudgetSource", "stopgap-test", "-BudgetSeconds", "60") 'Only for tests.*BudgetSeconds, BudgetSource stopgap-test'
+  Invoke-Refused ($ids + @("-GatePath", "$work\gate.json")) 'Only for tests.*GatePath'
+  Invoke-Refused ($ids + @("-StudyManagerUrl", "http://127.0.0.1:1")) 'Only for tests.*StudyManagerUrl'
+  Invoke-Refused ($ids + @("-BudgetLedgerDir", $work)) 'Only for tests.*BudgetLedgerDir'
+}
+Check "L2: a Study Manager budget needs all three numbers, takes no seconds, and a test must name its own server and claim folder" {
+  Invoke-Refused @("-BudgetSource", "study-manager", "-BudgetId", "7", "-ExperimentId", "11") 'needs -BudgetId, -ExperimentId and -DelegationId'
+  Invoke-Refused ($ids + @("-TestOnlyGate", "-GatePath", "$work\g.json", "-BudgetSeconds", "5")) 'BudgetSeconds is not accepted'
+  Invoke-Refused ($ids + @("-TestOnlyGate", "-GatePath", "$work\g.json")) 'needs -StudyManagerUrl and -BudgetLedgerDir'
+}
+if (Test-Path -LiteralPath $script:ConfigBGateRoot) { Write-Host "SKIP L3: the real gate folder exists on this PC; not launched against it" }
+else { Check "L3: an operational launch without the gate folder is refused" { Invoke-Refused $ids 'Gate folder refused.*does not exist' } }
+
+# ── Item 5: the snapshot lock ──
+function New-Snap([string]$Tag) {
+  $s = Join-Path $work "snap-$Tag"; New-Item -ItemType Directory -Path "$s\pkg\deep" | Out-Null
+  Set-Content -LiteralPath "$s\main.py" -Value 'print(1)' -NoNewline; Set-Content -LiteralPath "$s\pkg\mod.py" -Value 'V = 42' -NoNewline
+  Set-Content -LiteralPath "$s\pkg\deep\d.py" -Value '' -NoNewline
+  return $s
+}
+function Get-Listing([string]$S) { return (@(Get-ChildItem -LiteralPath $S -Recurse -Force | Sort-Object FullName | ForEach-Object { "$($_.FullName)|$(if (-not $_.PSIsContainer) { Get-FileSha256 $_.FullName })" }) -join "`n") }
+# Script-scope variables: the attempts run after this function has returned.
+function Get-Attempts([string]$S) {
+  $script:target = $S
+  $script:srcFile = Join-Path $work "outside.py"; Set-Content -LiteralPath $script:srcFile -Value 'X = 1'
+  $script:srcDir = Join-Path $work "outside-dir"; New-Item -ItemType Directory -Path $script:srcDir -Force | Out-Null
+  return [ordered]@{
+    "rewrite" = { [IO.File]::WriteAllText("$script:target\pkg\mod.py", 'V = 0') }
+    "append" = { [IO.File]::AppendAllText("$script:target\main.py", '#') }
+    "truncate, sharing everything" = { [IO.File]::Open("$script:target\main.py", 'Truncate', 'Write', 'ReadWrite, Delete').Dispose() }
+    "delete" = { [IO.File]::Delete("$script:target\pkg\mod.py") }
+    "rename" = { [IO.File]::Move("$script:target\main.py", "$script:target\main2.py") }
+    "rename out" = { [IO.File]::Move("$script:target\main.py", "$work\taken.py") }
+    "replace by move" = { [IO.File]::Move($script:srcFile, "$script:target\main.py", $true) }
+    "rename folder" = { [IO.Directory]::Move("$script:target\pkg\deep", "$script:target\pkg\deep2") }
+    "rename snapshot" = { [IO.Directory]::Move($script:target, "$($script:target)-moved") }
+    "delete snapshot" = { [IO.Directory]::Delete($script:target, $true) }
+    "add file" = { [IO.File]::WriteAllText("$script:target\sympy.py", 'x') }
+    "add file in subfolder" = { [IO.File]::WriteAllText("$script:target\pkg\deep\numpy.py", 'x') }
+    "copy in" = { [IO.File]::Copy($script:srcFile, "$script:target\new.py") }
+    "move in" = { [IO.File]::Move($script:srcFile, "$script:target\new.py") }
+    "add folder" = { [IO.Directory]::CreateDirectory("$script:target\scipy") }
+    "move folder in" = { [IO.Directory]::Move($script:srcDir, "$script:target\d") }
+    "junction in" = { New-Item -ItemType Junction -Path "$script:target\j" -Target $script:srcDir -ErrorAction Stop }
+    "hard link in" = { New-Item -ItemType HardLink -Path "$script:target\h.py" -Target $script:srcFile -ErrorAction Stop }
+    "alternate stream" = { [IO.File]::WriteAllText("$script:target\main.py:evil", 'x') }
+  }
+}
+Check "S1: while locked, every rewrite, delete, rename and add fails and the content is unchanged; reading works" {
+  $s = New-Snap "locked"; $before = Get-Listing $s
+  $lock = Lock-ConfigBSnapshot $s
+  try {
+    Assert-True ($lock.Handles.Count -eq 3) "held $($lock.Handles.Count) of 3"
+    $a = Get-Attempts $s
+    $through = @(foreach ($k in $a.Keys) { try { $null = & $a[$k]; $k } catch { if ($_.Exception.Message -notmatch 'denied|being used by another process|拒否') { "$k (other error: $($_.Exception.Message))" } } })
+    Assert-True ($through.Count -eq 0) "succeeded: $($through -join ', ')"
+    Assert-True ($a.Count -eq 19 -and (Get-Listing $s) -ceq $before) "content or listing changed"
+  } finally { Unlock-ConfigBSnapshot $lock }
+}
+Check "S2 (control): without the lock each of these attempts succeeds, so S1 is not passing for another reason" {
+  $names = @((Get-Attempts (New-Snap "names")).Keys); $i = 0
+  $blocked = @(foreach ($k in $names) { $s = New-Snap "free-$((++$i))"; try { $null = & (Get-Attempts $s)[$k] } catch { "$k ($($_.Exception.Message))" } })
+  Assert-True ($blocked.Count -eq 0) "blocked without a lock: $($blocked -join ', ')"
+}
+Check "S3: after unlock the folder is as before (no deny entry left) and can be changed" {
+  $s = New-Snap "unlock"; $acl = Get-ConfigBSddl $s
+  Unlock-ConfigBSnapshot (Lock-ConfigBSnapshot $s)
+  Assert-True ((Get-ConfigBSddl $s) -ceq $acl) "permissions differ"
+  [IO.File]::WriteAllText("$s\pkg\deep\x.py", 'x'); Remove-Item -LiteralPath $s -Recurse -Force
+}
+Check "S4: a file that someone already has open for writing makes the lock fail, with nothing held" {
+  $s = New-Snap "writer"; $w = [IO.File]::Open("$s\pkg\mod.py", 'Open', 'Write', 'ReadWrite')
+  try { Assert-Throws { Lock-ConfigBSnapshot $s } 'snapshot lock failed' } finally { $w.Dispose() }
+  [IO.File]::WriteAllText("$s\main.py", 'free again'); [IO.File]::WriteAllText("$s\added.py", 'x')
+}
+Check "S5: -KeepDeny releases the files but still refuses additions; the folder can still be deleted afterwards" {
+  $s = New-Snap "keep"; Unlock-ConfigBSnapshot (Lock-ConfigBSnapshot $s) -KeepDeny
+  Assert-Throws { [IO.File]::WriteAllText("$s\sympy.py", 'x') } 'denied'
+  Remove-Item -LiteralPath $s -Recurse -Force
+  Assert-True (-not (Test-Path -LiteralPath $s)) "still there"
+}
+
+Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $work) { Write-Host "left behind: $work" }
+Write-Host "operational tests: $script:passed passed, $script:failed failed"
+if ($script:failed -gt 0) { exit 1 } else { exit 0 }

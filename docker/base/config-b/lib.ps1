@@ -21,6 +21,10 @@ $script:ConfigBMarkerName = "OUTPUT_LIMIT_EXCEEDED.txt"
 # The shared code the gate and the state checks hash (QA item 1).
 $script:ConfigBLibPath = Join-Path $PSScriptRoot "lib.ps1"
 $script:ConfigBSandboxLibPath = Join-Path $PSScriptRoot "..\sandbox-lib.ps1"
+# Every script a launch runs. The gate records the hash of each one; a list that differs in any way closes the gate.
+$script:ConfigBGatedScripts = @("launch.ps1", "lib.ps1", "../sandbox-lib.ps1", "process.ps1", "gate-root.ps1", "budget.ps1",
+  "snapshot.ps1", "snapshot-copy.ps1", "snapshot-check.ps1", "snapshot-lock.ps1", "self-check.ps1", "probe.sh",
+  "watchdog.ps1", "output-watch.ps1", "workload-exec.ps1")
 
 # ── Small helpers ──
 
@@ -443,7 +447,7 @@ function Get-ConfigBBudgetCheck([int]$BudgetSeconds, $State) {
   $stateBudget = ConvertTo-ConfigBLong (Get-Prop $State 'budget_sec')
   $pass = ($BudgetSeconds -gt 0) -and ($stateBudget -eq $BudgetSeconds)
   return New-ConfigBCheck "6c" "a positive budget is given and matches the watchdog's record" $pass `
-    "budget=$BudgetSeconds recorded=$stateBudget (TODO: check against the scheduler's approval record)"
+    "budget=$BudgetSeconds recorded=$stateBudget (launch.ps1 checks where the budget comes from)"
 }
 
 function Get-ConfigBOutputCheck {
@@ -482,13 +486,21 @@ function Test-ConfigBRecordedHash([string]$Path, $Recorded) {
   return ((Get-FileSha256 $Path) -ceq $Recorded)
 }
 
+# The gate's 'scripts' entry for the current files.
+function Get-ConfigBScriptHashes([string]$Folder = $PSScriptRoot) {
+  $h = [ordered]@{}
+  foreach ($n in $script:ConfigBGatedScripts) { $h[$n] = Get-FileSha256 (Join-Path $Folder $n) }
+  return $h
+}
+
 function Assert-ConfigBGate {
   param(
     [Parameter(Mandatory)][string]$GatePath,
     [string]$WatchdogPath = (Join-Path $PSScriptRoot "watchdog.ps1"),
     [string]$OutputWatchPath = (Join-Path $PSScriptRoot "output-watch.ps1"),
     [string]$LibPath = $script:ConfigBLibPath,
-    [string]$SandboxLibPath = $script:ConfigBSandboxLibPath
+    [string]$SandboxLibPath = $script:ConfigBSandboxLibPath,
+    [string]$ScriptFolder = $PSScriptRoot
   )
   # Every path is made absolute once, here, so the existence test and the read see the same file.
   $GatePath = Get-ConfigBFullPath $GatePath
@@ -522,6 +534,17 @@ function Assert-ConfigBGate {
   foreach ($c in $checks7) {
     if (-not (Test-ConfigBRecordedHash $c.Path $c.Rec)) {
       throw "config B refused: 7b does not hold for the current $($c.Name). Re-run acceptance.tests.ps1."
+    }
+  }
+  # All launch scripts: the recorded names must be exactly the current list, and every hash must hold.
+  $rec = Get-Prop $g 'scripts'
+  $names = @(if ($null -ne $rec) { $rec.PSObject.Properties | ForEach-Object { $_.Name } })
+  $diff = @(@($script:ConfigBGatedScripts | Where-Object { $names -cnotcontains $_ }) + @($names | Where-Object { $script:ConfigBGatedScripts -cnotcontains $_ }))
+  if ($diff.Count -gt 0) { throw "config B refused: the gate does not list exactly the launch scripts ($($diff -join ', ')). Re-run acceptance.tests.ps1." }
+  $folder = Get-ConfigBFullPath $ScriptFolder
+  foreach ($n in $script:ConfigBGatedScripts) {
+    if (-not (Test-ConfigBRecordedHash (Join-Path $folder $n) (Get-Prop $rec $n))) {
+      throw "config B refused: the gate does not hold for the current $n. Re-run acceptance.tests.ps1."
     }
   }
   return "gate open"

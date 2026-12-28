@@ -16,7 +16,8 @@
     hang-run-ps             the same, and the label lookup never answers         (R1/QA3-d)
     hang-after-exec         from the workload exec on, stop, rm and state queries never answer (watchers alive but stuck)
     slow-self-check         self-check is delayed past the launcher's deadline, watchers stuck meanwhile (R1/QA3-f)
-    exec-tamper             appends to a snapshot file during the workload        (R3: detection)
+    exec-tamper             tries to rewrite, delete, rename and add in the snapshot during the workload (T-120 item 5)
+    exec-unlock-add         removes the deny entry (same account), then adds a file  (R3: detection after the run)
     exec-readonly           makes run.json read-only during the workload          (R5)
   Modes that act on the workload only do so for the workload's own exec (its command line contains workload.log).
   Every container the tests start has the name prefix sandbox-cfgb-rev-<group>-. The foreign container is named <prefix>foreign.
@@ -30,12 +31,13 @@
 param(
   [Parameter(Mandatory)][string]$GatePath,
   [Parameter(Mandatory)][string]$WorkDir,
-  [ValidateSet('all', 'gate', 'image', 'run', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check')][string]$Group = 'all'
+  [ValidateSet('all', 'gate', 'image', 'run', 'lock', 'budget', 'operational', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check')][string]$Group = 'all'
 )
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
 . (Join-Path $here "lib.ps1")
 . (Join-Path $here "process.ps1")
+. (Join-Path $here "fake-sm.ps1")
 $launch = Join-Path $here "launch.ps1"
 $copy = Join-Path $here "snapshot-copy.ps1"
 $realDocker = @((Get-Command docker -CommandType Application).Source)[0]   # first match only (docker.exe)
@@ -110,7 +112,19 @@ if (`$mode -match 'kill-wd' -and `$isWorkload) {
   Stop-Process -Id ([int]`$st.pid) -Force -ErrorAction SilentlyContinue
   Start-Sleep -Seconds 1
 }
-if (`$mode -eq 'exec-tamper' -and `$isWorkload) { Add-Content -LiteralPath (Join-Path `$env:CFGB_SHIM_SNAP 'README.txt') -Value 'tampered' }
+if (`$mode -eq 'exec-tamper' -and `$isWorkload) {
+  `$s = `$env:CFGB_SHIM_SNAP; `$log = `$env:CFGB_SHIM_RUNDIR + '.tamper'
+  `$ops = [ordered]@{
+    rewrite = { [IO.File]::WriteAllText("`$s\README.txt", 'tampered') }; delete = { [IO.File]::Delete("`$s\data\input.csv") }
+    rename = { [IO.File]::Move("`$s\data\notes.txt", "`$s\data\n2.txt") }; add = { [IO.File]::WriteAllText("`$s\sympy.py", 'x') }
+    addsub = { [IO.File]::WriteAllText("`$s\data\numpy.py", 'x') }
+  }
+  foreach (`$k in `$ops.Keys) { try { `$null = & `$ops[`$k]; Add-Content -LiteralPath `$log -Value "`$k DONE" } catch { Add-Content -LiteralPath `$log -Value "`$k failed" } }
+}
+if (`$mode -eq 'exec-unlock-add' -and `$isWorkload) {
+  `$null = & icacls `$env:CFGB_SHIM_SNAP /remove:d '*S-1-1-0'
+  [IO.File]::WriteAllText((Join-Path `$env:CFGB_SHIM_SNAP 'sympy.py'), 'x')
+}
 if (`$mode -eq 'exec-readonly' -and `$isWorkload) { (Get-Item -LiteralPath `$env:CFGB_SHIM_RUNJSON).IsReadOnly = `$true }
 `$input | & `$real @args
 exit `$LASTEXITCODE
@@ -118,7 +132,8 @@ exit `$LASTEXITCODE
 
 function Invoke-Launch {
   param([string]$Name, [string]$RunDir, [string]$Workload, [string]$Mode = "", [string]$Gate = $GatePath,
-        [string[]]$Extra = @(), [switch]$NoTestOnly, [string]$Repo = $repo, [int]$Budget = 300, [string]$Foreign = "")
+        [string[]]$Extra = @(), [switch]$NoTestOnly, [string]$Repo = $repo, [int]$Budget = 300, [string]$Foreign = "",
+        [string[]]$BudgetArgs = @(), [string]$Launcher = $launch)
   $keys = @("PATH", "CFGB_SHIM", "CFGB_SHIM_SNAP", "CFGB_SHIM_RUNJSON", "CFGB_SHIM_RUNDIR", "CFGB_FOREIGN_ID")
   $saved = @{}; foreach ($k in $keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k) }
   try {
@@ -128,9 +143,11 @@ function Invoke-Launch {
     $env:CFGB_SHIM_RUNJSON = (Join-Path $RunDir "run.json")
     $env:CFGB_SHIM_RUNDIR = $RunDir
     $env:CFGB_FOREIGN_ID = $Foreign
-    $argList = @("-NoProfile", "-File", $launch, "-Name", $Name, "-RepoDir", $Repo, "-ApprovedCommit", $commit, "-AllowedFolder", "work",
-      "-BudgetSeconds", "$Budget", "-BudgetSource", "stopgap-test", "-GatePath", $Gate, "-RunDir", $RunDir, "-Workload", $Workload)
-    $argList += $Extra
+    if ($BudgetArgs.Count -eq 0) { $BudgetArgs = @("-BudgetSeconds", "$Budget", "-BudgetSource", "stopgap-test") }
+    $argList = @("-NoProfile", "-File", $Launcher, "-Name", $Name, "-RepoDir", $Repo, "-ApprovedCommit", $commit, "-AllowedFolder", "work",
+      "-RunDir", $RunDir, "-Workload", $Workload)
+    $argList += $BudgetArgs + $Extra
+    if ($Gate) { $argList += @("-GatePath", $Gate) }
     if (-not $NoTestOnly) { $argList += "-TestOnlyGate" }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     # The launcher runs as a process with its output in files: capturing a pipe would wait for every process that inherited it.
@@ -206,7 +223,7 @@ if ($parentShort -ieq $parentLong) {
 
 $run = Get-RunFolder "no-test-only"
 $r = Invoke-Launch -Name "${prefix}nr" -RunDir $run -Workload "echo x" -NoTestOnly
-Add-Result "R4e" ($r.Code -ne 0 -and $r.Text -match 'no owner-approved gate root' -and -not (Test-Path $run)) "without -TestOnlyGate: refused, nothing created (exit $($r.Code))"
+Add-Result "R4e" ($r.Code -ne 0 -and $r.Text -match 'Only for tests' -and -not (Test-Path $run)) "without -TestOnlyGate a given gate path and a stopgap budget are refused, nothing created (exit $($r.Code))"
 
 # R4-d: no root is approved, so a caller must not be able to claim one, with or without -TestOnlyGate.
 $claimed = Join-Path $work "claimed-root"; New-Item -ItemType Directory -Path $claimed | Out-Null
@@ -420,13 +437,97 @@ Add-Result "R2c-3" ($r.Code -ne 0 -and $rec.outcome -ceq "container_run_failed" 
 Remove-TestContainer $name
 }
 
-if (Test-Group 'run') {
-# ── R3-c: the snapshot is changed on the host during the workload -> snapshot_changed (detection) ──
+if (Test-Group 'lock') {
+# ── T-120 item 5: attempts to change the snapshot on the host during the workload fail, and the run is unaffected ──
 $run = Get-RunFolder "tamper"; $name = "${prefix}tp"
-$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "exec-tamper"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "cat README.txt data/input.csv data/notes.txt; ls -R" -Mode "exec-tamper"
 $rec = Read-Record $run
-Add-Result "R3c" ($r.Code -ne 0 -and $rec.outcome -ceq "snapshot_changed") "host-side change during the run -> outcome=$($rec.outcome), exit $($r.Code)"
+$tries = @(Get-Content -LiteralPath ($run + ".tamper") -ErrorAction SilentlyContinue)
+$log = "$(Get-Content -LiteralPath (Join-Path $run "out\workload.log") -Raw -ErrorAction SilentlyContinue)"
+Add-Result "LK1" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $rec.snapshot_files_locked -eq 3 -and $tries.Count -eq 5 -and @($tries -like '* failed').Count -eq 5 -and
+    $log.StartsWith("harmless test input1,2,3notes") -and $log -notmatch 'sympy|numpy|tampered') `
+  "host-side rewrite, delete, rename and adds during the run: $($tries -join ', '); outcome=$($rec.outcome), files held=$($rec.snapshot_files_locked), exit $($r.Code)"
+$snapDir = Join-Path $run "snapshot"
+$deny = @(& icacls $snapDir | Where-Object { $_ -match 'DENY' })
+Add-Result "LK2" ($deny.Count -eq 0) "the deny entry is removed after the run"
 
+# ── R3-c: the same account removes the control and adds a file -> found by the check after the run ──
+$run = Get-RunFolder "unlock-add"; $name = "${prefix}ua"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "exec-unlock-add"
+$rec = Read-Record $run
+Add-Result "R3c" ($r.Code -ne 0 -and $rec.outcome -ceq "snapshot_changed") "control removed and a file added during the run -> outcome=$($rec.outcome), exit $($r.Code)"
+}
+
+if (Test-Group 'budget') {
+# ── T-120 item 3: the budget comes from a (fake) Study Manager ──
+$sm = Start-FakeSm @{ 7 = @{ Status = 200; Body = (New-FakeBudgetBody) }; 8 = @{ Status = 200; Body = (New-FakeBudgetBody @{ id = 8; budget_seconds = 5 }) }
+  9 = @{ Status = 200; Body = (New-FakeBudgetBody @{ id = 9 }) }; 10 = @{ Status = 500; Body = '{}' } }
+$ledger = Join-Path $work "claims"
+function Get-BudgetArgs([int]$Id, [int]$Exp = 11, [int]$Del = 3) {
+  return @("-BudgetSource", "study-manager", "-BudgetId", "$Id", "-ExperimentId", "$Exp", "-DelegationId", "$Del", "-StudyManagerUrl", $sm.Url, "-BudgetLedgerDir", $ledger)
+}
+try {
+  $run = Get-RunFolder "budget-ok"
+  $r = Invoke-Launch -Name "${prefix}ok" -RunDir $run -Workload "echo done" -BudgetArgs (Get-BudgetArgs 7)
+  $rec = Read-Record $run
+  $wdBudget = if (Test-Path "$run\watchdog.json") { (Get-Content "$run\watchdog.json" -Raw | ConvertFrom-Json).budget_sec }
+  Add-Result "BU1" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $rec.budget_seconds -eq 300 -and $wdBudget -eq 300 -and $rec.budget_source -ceq "study-manager" -and
+      $rec.budget_id -eq 7 -and $rec.experiment_id -eq 11 -and $rec.delegation_id -eq 3 -and (Test-Path "$ledger\budget-7.json")) `
+    "budget 7 read: outcome=$($rec.outcome), seconds in run.json=$($rec.budget_seconds), in the watchdog=$wdBudget, claimed=$(Test-Path "$ledger\budget-7.json")"
+
+  $bad = @(); $i = 0
+  foreach ($case in @(@{ A = (Get-BudgetArgs 7); P = 'already used' }, @{ A = (Get-BudgetArgs 9 12); P = 'node_id' }, @{ A = (Get-BudgetArgs 9 11 4); P = 'delegation_id' },
+      @{ A = (Get-BudgetArgs 10); P = 'HTTP 500' }, @{ A = (Get-BudgetArgs 99); P = 'HTTP 404' })) {
+    $run = Get-RunFolder "budget-bad-$((++$i))"
+    $r = Invoke-Launch -Name "${prefix}bad" -RunDir $run -Workload "echo x" -BudgetArgs $case.A
+    if ($r.Code -eq 0 -or (Test-Path $run) -or $r.Text -notmatch $case.P) { $bad += "case $i exit=$($r.Code)" }
+  }
+  Add-Result "BU2" ($bad.Count -eq 0 -and -not (Test-Path "$ledger\budget-9.json")) "used, other experiment, other delegation, unreadable, unknown: refused, nothing created or claimed $($bad -join '; ')"
+
+  $run = Get-RunFolder "budget-timeout"
+  $r = Invoke-Launch -Name "${prefix}to" -RunDir $run -Workload "sleep 300" -BudgetArgs (Get-BudgetArgs 8)
+  $rec = Read-Record $run
+  $wd = if (Test-Path "$run\watchdog.json") { Get-Content "$run\watchdog.json" -Raw | ConvertFrom-Json }
+  Add-Result "BU3" ($r.Code -ne 0 -and $rec.outcome -ceq "timeout" -and $wd.budget_sec -eq 5 -and ($null -eq (Get-ContainerState "${prefix}to"))) `
+    "a 5 s budget from the record stops the run (after the 60 s grace): outcome=$($rec.outcome), stop $($wd.stop_latency_sec) s after the deadline, container removed"
+  Add-Result "BU4" (@($sm.Requests | Where-Object { $_ -cnotmatch '\AGET /api/v1/runner/run-budgets/[0-9]+ ' }).Count -eq 0) "the launcher only made GET requests for budgets ($($sm.Requests.Count))"
+} finally { Stop-FakeSm $sm }
+}
+
+if (Test-Group 'operational') {
+# ── T-120 item 4: the operational path as a whole. A real administrator-owned gate folder needs elevation, so this runs a COPY
+# of the scripts with three things replaced: the fixed gate root, the Study Manager address, and the folder check (a stub).
+# It shows the wiring (gate from the root, provenance, budget, claim), NOT that a real folder passes the check. ──
+$sm = Start-FakeSm @{ 7 = @{ Status = 200; Body = (New-FakeBudgetBody) } }
+try {
+  $copyDir = Join-Path $work "copy\config-b"; New-Item -ItemType Directory -Path $copyDir | Out-Null
+  foreach ($n in $script:ConfigBGatedScripts) { Copy-Item -LiteralPath (Join-Path $here $n) -Destination (Join-Path $copyDir $n) }
+  $opRoot = Join-Path $work "op-root"; New-Item -ItemType Directory -Path $opRoot | Out-Null
+  $opLedger = Join-Path $work "op-claims"
+  $gr = [IO.File]::ReadAllText("$copyDir\gate-root.ps1"); $bu = [IO.File]::ReadAllText("$copyDir\budget.ps1")
+  $gr2 = $gr.Replace("'C:\ProgramData\multiagents-config-b'", "'$opRoot'") + "`nfunction Assert-ConfigBGateRoot([string]`$Root) { }`n"
+  $bu2 = $bu.Replace("'http://127.0.0.1:8100'", "'$($sm.Url)'") + "`nfunction Get-ConfigBBudgetLedgerDir { return '$opLedger' }`n"
+  if ($gr2 -notmatch [regex]::Escape($opRoot) -or $bu2 -match ':8100' -or $bu2 -notmatch [regex]::Escape($sm.Url)) { throw "the test copy was not changed as intended" }
+  [IO.File]::WriteAllText("$copyDir\gate-root.ps1", $gr2); [IO.File]::WriteAllText("$copyDir\budget.ps1", $bu2)
+  $g = Get-Content -LiteralPath $GatePath -Raw | ConvertFrom-Json -AsHashtable
+  $g.scripts = Get-ConfigBScriptHashes $copyDir
+  Write-ConfigBState (Join-Path $opRoot "gate.json") $g
+  $opArgs = @("-BudgetSource", "study-manager", "-BudgetId", "7", "-ExperimentId", "11", "-DelegationId", "3")
+  $run = Get-RunFolder "operational"
+  $r = Invoke-Launch -Name "${prefix}op" -RunDir $run -Workload "echo done" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opArgs
+  $rec = Read-Record $run
+  Add-Result "OP1" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $rec.gate_provenance -ceq "operational" -and $rec.gate -ceq (Join-Path $opRoot "gate.json") -and $rec.budget_id -eq 7 -and (Test-Path "$opLedger\budget-7.json")) `
+    "copy with a stubbed folder check: outcome=$($rec.outcome), provenance=$($rec.gate_provenance), budget=$($rec.budget_id)"
+  # The unstubbed check on the same folder (owned by this account) refuses.
+  [IO.File]::WriteAllText("$copyDir\gate-root.ps1", $gr.Replace("'C:\ProgramData\multiagents-config-b'", "'$opRoot'"))
+  $g.scripts = Get-ConfigBScriptHashes $copyDir; Write-ConfigBState (Join-Path $opRoot "gate.json") $g
+  $run = Get-RunFolder "operational-real-check"
+  $r = Invoke-Launch -Name "${prefix}oc" -RunDir $run -Workload "echo x" -Launcher "$copyDir\launch.ps1" -Gate "" -NoTestOnly -BudgetArgs $opArgs
+  Add-Result "OP2" ($r.Code -ne 0 -and -not (Test-Path $run) -and $r.Text -match 'Gate folder refused') "with the real check, a gate folder owned by this account is refused, nothing created (exit $($r.Code))"
+} finally { Stop-FakeSm $sm }
+}
+
+if (Test-Group 'run') {
 # ── R5: run.json cannot be written after the workload -> launcher exits nonzero and says so ──
 $run = Get-RunFolder "readonly"; $name = "${prefix}ro"
 $r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "exec-readonly"

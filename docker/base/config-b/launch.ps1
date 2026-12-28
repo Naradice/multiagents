@@ -4,10 +4,16 @@
 .DESCRIPTION
   Order (each step stops the run unless it passes):
     1. Refuse (no folder created) unless every input is valid, the gate is open, and the gate path is provably
-       outside the run folder (canonical identity, reparse chain checked). No gate root is approved yet, so every run
-       needs -TestOnlyGate and is recorded as test-only. There is no operational mode (R4).
+       outside the run folder (canonical identity, reparse chain checked).
+         operational (no -TestOnlyGate): the gate is the one in the fixed root (gate-root.ps1), which only administrators
+           can write; the budget comes from Study Manager. The gate path, the Study Manager address and the claim folder
+           cannot be given. Recorded as gate_provenance "operational". Refused when elevated.
+         test (-TestOnlyGate): -GatePath is given; the budget is -BudgetSeconds (stopgap-test) or a Study Manager that the
+           test names. Recorded as "test-only".
     2. Refuse if the run folder's parent chain has a reparse point; create the run folder exclusively; write run.json.
-    3. Copy the approved folder into the snapshot folder (snapshot-copy.ps1, raw blob bytes).
+    3. Copy the approved folder into the snapshot folder (snapshot-copy.ps1, raw blob bytes), then lock it until the
+       check after the run (snapshot-lock.ps1). The self-check compares the locked content with the commit. Then claim
+       the budget: its number cannot be used again, whatever happens to this run.
     4. Record the run label, then create a HELD container (sleep infinity) with label multiagents.config-b.run=<guid>. The container becomes
        OWNED only after an inspect proves its ID, exact label and exact name (R2-c). Until then it is a candidate;
        a candidate is never stopped or removed. Owned IDs are used for every later docker call.
@@ -20,7 +26,7 @@
     9. Teardown by ID: bounded retries, confirmed by a state query showing missing. If not confirmed, the outcome
        is teardown_unconfirmed and the container is NOT claimed stopped (the watchers keep retrying).
    10. Success only if: teardown confirmed, both watchers exited with code 0 in status exited, snapshot unchanged
-       after the run (detection only; see README), workload exit 0.
+       after the run, workload exit 0.
   Every docker call and child process has a time limit (process.ps1). A timeout is recorded as unknown, never as stopped.
   run.json is written at every stage. A failed write exits nonzero. Exit 0 = outcome ok.
 #>
@@ -29,10 +35,17 @@ param(
   [Parameter(Mandatory)][string]$RepoDir,
   [Parameter(Mandatory)][string]$ApprovedCommit,
   [Parameter(Mandatory)][string]$AllowedFolder,
-  [Parameter(Mandatory)][int]$BudgetSeconds,
-  [Parameter(Mandatory)][ValidateSet('stopgap-test')][string]$BudgetSource,
-  [Parameter(Mandatory)][string]$GatePath,
+  [Parameter(Mandatory)][ValidateSet('study-manager', 'stopgap-test')][string]$BudgetSource,
+  # study-manager: the run_budgets row, and the experiment and delegation it must belong to.
+  [long]$BudgetId,
+  [long]$ExperimentId,
+  [long]$DelegationId,
+  # Tests only (each one is refused without -TestOnlyGate).
   [switch]$TestOnlyGate,
+  [string]$GatePath,
+  [int]$BudgetSeconds,          # stopgap-test only
+  [string]$StudyManagerUrl,
+  [string]$BudgetLedgerDir,
   [Parameter(Mandatory)][string]$RunDir,
   [Parameter(Mandatory)][string]$Workload,
   # A local image ID (build-image.ps1). Without it the image is lib.ps1's $ConfigBImage, as before.
@@ -42,6 +55,9 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "lib.ps1")
 . (Join-Path $PSScriptRoot "snapshot.ps1")
 . (Join-Path $PSScriptRoot "process.ps1")
+. (Join-Path $PSScriptRoot "gate-root.ps1")
+. (Join-Path $PSScriptRoot "budget.ps1")
+. (Join-Path $PSScriptRoot "snapshot-lock.ps1")
 
 # Time limits of the launcher's own steps (not of the workload: that is the budget).
 $RunTimeoutSeconds = 120        # docker run
@@ -186,7 +202,24 @@ if (-not $Name.StartsWith($script:ConfigBContainerPrefix, [StringComparison]::Or
   throw "Name must start with '$($script:ConfigBContainerPrefix)' (config B containers only)."
 }
 if ($ApprovedCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw "ApprovedCommit must be a full 40-digit lowercase SHA." }
-if ($BudgetSeconds -le 0) { throw "No budget: config B refuses to run without a positive budget (design §1.1, 6c)." }
+$boundNames = @($PSBoundParameters.Keys)
+if ($TestOnlyGate) {
+  if (-not $GatePath) { throw "-TestOnlyGate needs -GatePath." }
+} else {
+  $testOnly = @('GatePath', 'BudgetSeconds', 'StudyManagerUrl', 'BudgetLedgerDir' | Where-Object { $boundNames -ccontains $_ })
+  if ($BudgetSource -cne 'study-manager') { $testOnly += "BudgetSource $BudgetSource" }
+  if ($testOnly.Count -gt 0) { throw "Only for tests (with -TestOnlyGate): $($testOnly -join ', '). An operational run uses the fixed gate folder and a Study Manager budget." }
+  if (Test-ConfigBElevated) { throw "Operational use is refused in an elevated process: it could write the gate it relies on." }
+}
+$useStudyManager = $BudgetSource -ceq 'study-manager'
+if ($useStudyManager) {
+  if ($boundNames -ccontains 'BudgetSeconds') { throw "-BudgetSeconds is not accepted with a Study Manager budget: the seconds come from the record." }
+  if ($BudgetId -le 0 -or $ExperimentId -le 0 -or $DelegationId -le 0) { throw "No budget: a Study Manager budget needs -BudgetId, -ExperimentId and -DelegationId." }
+  if ($TestOnlyGate -and -not ($StudyManagerUrl -and $BudgetLedgerDir)) { throw "A test with a Study Manager budget needs -StudyManagerUrl and -BudgetLedgerDir (never the real ones)." }
+} else {
+  if ($BudgetSeconds -le 0) { throw "No budget: config B refuses to run without a positive budget (design §1.1, 6c)." }
+  if ($BudgetId -or $ExperimentId -or $DelegationId -or $StudyManagerUrl -or $BudgetLedgerDir) { throw "A stopgap-test budget takes only -BudgetSeconds." }
+}
 if ([string]::IsNullOrWhiteSpace($Workload)) { throw "Workload is empty." }
 # An image given by the caller is named by content only: a tag or a repository name is refused, an empty value too.
 $useImageId = $PSBoundParameters.ContainsKey('ImageId')
@@ -196,7 +229,7 @@ $script:RunFull = Get-ConfigBFullPath $RunDir
 if (Test-Path -LiteralPath $script:RunFull) { throw "RunDir '$($script:RunFull)' already exists; use a new one." }
 # The run folder's parent chain must hold no reparse point, before anything is created (R3).
 Assert-NoReparseChain $script:RunFull
-$gateFull = Get-ConfigBFullPath $GatePath
+$gateFull = if ($TestOnlyGate) { Get-ConfigBFullPath $GatePath } else { Join-Path $script:ConfigBGateRoot $script:ConfigBGateFileName }
 Assert-NoReparseChain $gateFull
 
 $runCanon = Get-CanonicalPath $script:RunFull
@@ -204,12 +237,9 @@ $gateCanon = Get-CanonicalPath $gateFull
 if (Test-PathInside $gateCanon $runCanon) {
   throw "The gate path resolves inside the run folder (the container can write /out). Refused."
 }
-# Gate hashes prove that the code matches, not who controls the folder. No gate root is approved, so a caller cannot
-# claim one: test-only is the single mode until the owner approves a root and its check is added here (R4-d).
-if (-not $TestOnlyGate) {
-  throw "Operational use is blocked: no owner-approved gate root exists. Only -TestOnlyGate runs (tests) are possible."
-}
-$gateProvenance = "test-only"
+# Gate hashes prove that the code matches, not who controls the folder: that is what the root check is for (R4-d).
+if (-not $TestOnlyGate) { Assert-ConfigBGateRoot $script:ConfigBGateRoot }
+$gateProvenance = if ($TestOnlyGate) { "test-only" } else { "operational" }
 $null = Assert-ConfigBGate -GatePath $gateFull   # throws unless 6b and 7b passed on the current code
 $info = Invoke-BoundedDocker @("info", "--format", "{{.ServerVersion}}")
 if ($info.ExitCode -ne 0) { throw "Docker does not answer ($(Get-ExitText $info)). Nothing was created." }
@@ -221,6 +251,16 @@ $same = Invoke-BoundedDocker @("inspect", $Name)
 if ($same.ExitCode -eq 0) { throw "A container named '$Name' already exists; refusing to touch it." }
 if ($null -eq $same.ExitCode) { throw "Could not check the container name ($(Get-ExitText $same)). Nothing was created." }
 
+# The budget: read here, claimed just before the container is created. A used number is refused before anything is created.
+if ($useStudyManager) {
+  $smUrl = if ($TestOnlyGate) { $StudyManagerUrl } else { $script:ConfigBStudyManagerUrl }
+  $ledger = if ($TestOnlyGate) { Get-ConfigBFullPath $BudgetLedgerDir } else { Get-ConfigBBudgetLedgerDir }
+  Assert-NoReparseChain $ledger
+  $claimPath = Get-ConfigBClaimPath $ledger $BudgetId
+  if (Test-Path -LiteralPath $claimPath) { throw "Run budget $BudgetId was already used ($claimPath). Nothing was created." }
+  $BudgetSeconds = (Read-ConfigBRunBudget -BaseUrl $smUrl -BudgetId $BudgetId -ExperimentId $ExperimentId -DelegationId $DelegationId).Seconds
+}
+
 # ── 2. Run folder (exclusive) and the first record ──
 New-Item -ItemType Directory -Path $script:RunFull -ErrorAction Stop | Out-Null
 $snap = Join-Path $script:RunFull "snapshot"
@@ -230,10 +270,12 @@ $owState = Join-Path $script:RunFull "output-watch.json"
 $scResult = Join-Path $script:RunFull "self-check.json"
 $script:Record = [ordered]@{
   name = $Name; budget_seconds = $BudgetSeconds; budget_source = $BudgetSource; grace_seconds = $script:ConfigBGraceSeconds
+  budget_id = $(if ($useStudyManager) { $BudgetId }); experiment_id = $(if ($useStudyManager) { $ExperimentId }); delegation_id = $(if ($useStudyManager) { $DelegationId })
   approved_commit = $ApprovedCommit; allowed_folder = $AllowedFolder; gate = $gateFull; gate_provenance = $gateProvenance
   image_ref = $image; image_id = $null; python_version = $null
   level = 2; config = "B"; started_utc = (Get-ConfigBNowUtc).ToString("o"); outcome = $null
   run_label = $null; container_id = $null; unverified_container_ids = @(); cleanup = $null; steps = @()
+  snapshot_files_locked = $null
 }
 $null = Write-RunRecord
 if (-not $script:RecordWritten) { exit 1 }
@@ -247,6 +289,7 @@ $wd = $null; $ow = $null; $exec = $null
 $watcherDied = $false
 $workloadCode = $null
 $abandoned = $false
+$lock = $null           # the snapshot lock, held until the check after the run
 
 function Test-WatchersAlive { return ($null -ne $wd) -and ($null -ne $ow) -and (-not $wd.HasExited) -and (-not $ow.HasExited) }
 
@@ -255,7 +298,15 @@ try {
   $copy = Invoke-ChildScript "snapshot-copy.ps1" @("-RepoDir", $RepoDir, "-Commit", $ApprovedCommit, "-AllowedFolder", $AllowedFolder, "-SnapshotDir", $snap)
   $script:Record.steps += "snapshot-copy $(Get-ExitText $copy) :: $("$($copy.Out) $($copy.Err)".Trim())"
   if ($copy.ExitCode -ne 0) { $script:Record.outcome = "snapshot_failed"; throw "snapshot copy failed" }
+  try { $lock = Lock-ConfigBSnapshot $snap } catch { $script:Record.outcome = "snapshot_lock_failed"; throw }
+  $script:Record.snapshot_files_locked = $lock.Handles.Count
   New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
+  if ($useStudyManager) {
+    try {
+      New-ConfigBBudgetClaim $ledger $BudgetId ([ordered]@{ budget_id = $BudgetId; experiment_id = $ExperimentId; delegation_id = $DelegationId
+        run_dir = $script:RunFull; name = $Name; claimed_utc = (Get-ConfigBNowUtc).ToString("o") })
+    } catch { $script:Record.outcome = "budget_not_claimed"; throw }
+  }
 
   # ── 4. Held container. The run's own report of an ID is only a candidate. ──
   $runArgs = New-ConfigBRunArgs -Name $Name -WorkspaceDir $snap -OutDir $out -Image $image
@@ -426,6 +477,11 @@ try {
     $after = Invoke-ChildScript "snapshot-check.ps1" @("-RepoDir", $RepoDir, "-Commit", $ApprovedCommit, "-AllowedFolder", $AllowedFolder, "-SnapshotDir", $snap)
     $snapAfterCode = $after.ExitCode
     $script:Record.steps += "snapshot after run $(Get-ExitText $after)"
+  }
+  if ($lock) {
+    # Held through the check above. If the container may still run, the deny entry stays (the handles end with this process).
+    $mayRun = ($script:Record.outcome -ceq 'teardown_unconfirmed') -or ($owned -and -not ($teardown -and $teardown.gone))
+    try { Unlock-ConfigBSnapshot $lock -KeepDeny:$mayRun } catch { $script:Record.steps += "snapshot unlock: $($_.Exception.Message)" }
   }
   if ($owned -and -not ($teardown -and $teardown.gone)) { $script:Record.outcome = "teardown_unconfirmed" }
   elseif (-not $script:Record.outcome) {
