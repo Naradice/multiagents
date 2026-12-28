@@ -25,7 +25,7 @@
 param(
   [Parameter(Mandatory)][string]$GatePath,
   [Parameter(Mandatory)][string]$WorkDir,
-  [ValidateSet('all', 'gate', 'run', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check')][string]$Group = 'all'
+  [ValidateSet('all', 'gate', 'image', 'run', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check')][string]$Group = 'all'
 )
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
@@ -420,6 +420,24 @@ Add-Result "R5" ($r.Code -ne 0 -and $r.Text -match 'RUN RECORD NOT WRITTEN' -and
   "record write failure -> exit $($r.Code), stated on stderr, container removed"
 attrib -r (Join-Path $run "run.json") 2>$null
 Stop-RecordedWatchers $run
+}
+
+if (Test-Group 'image') {
+# ── T-120 item 9: the image is taken by ID and recorded. -ImageId here is the local ID of sandbox-base:local. ──
+$baseId = (& $realDocker image inspect -f '{{.Id}}' sandbox-base:local | Out-String).Trim()
+$run = Get-RunFolder "image-id"
+$r = Invoke-Launch -Name "${prefix}id" -RunDir $run -Workload "echo done" -Extra @("-ImageId", $baseId)
+$rec = Read-Record $run
+Add-Result "IM1" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $rec.image_ref -ceq $baseId -and $rec.image_id -ceq $baseId) `
+  "run by image ID: outcome=$($rec.outcome), recorded image_id matches=$($rec.image_id -ceq $baseId)"
+
+$bad = @(); $n = 0
+foreach ($v in @("sandbox-base:local", $baseId.ToUpperInvariant(), ("sha256:" + ("0" * 64)))) {
+  $run = Get-RunFolder "image-bad-$((++$n))"
+  $r = Invoke-Launch -Name "${prefix}ib" -RunDir $run -Workload "echo x" -Extra @("-ImageId", $v)
+  if ($r.Code -eq 0 -or (Test-Path $run)) { $bad += $v }
+}
+Add-Result "IM2" ($bad.Count -eq 0) "a tag, a malformed ID and an unknown ID are refused before anything is created $($bad -join ' ')"
 }
 
 # ── Cleanup: the foreign container is removed by the test itself; test containers must all be gone ──

@@ -34,7 +34,9 @@ param(
   [Parameter(Mandatory)][string]$GatePath,
   [switch]$TestOnlyGate,
   [Parameter(Mandatory)][string]$RunDir,
-  [Parameter(Mandatory)][string]$Workload
+  [Parameter(Mandatory)][string]$Workload,
+  # A local image ID (build-image.ps1). Without it the image is lib.ps1's $ConfigBImage, as before.
+  [string]$ImageId
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "lib.ps1")
@@ -186,6 +188,10 @@ if (-not $Name.StartsWith($script:ConfigBContainerPrefix, [StringComparison]::Or
 if ($ApprovedCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw "ApprovedCommit must be a full 40-digit lowercase SHA." }
 if ($BudgetSeconds -le 0) { throw "No budget: config B refuses to run without a positive budget (design §1.1, 6c)." }
 if ([string]::IsNullOrWhiteSpace($Workload)) { throw "Workload is empty." }
+# An image given by the caller is named by content only: a tag or a repository name is refused, an empty value too.
+$useImageId = $PSBoundParameters.ContainsKey('ImageId')
+if ($useImageId -and $ImageId -cnotmatch '\Asha256:[0-9a-f]{64}\z') { throw "ImageId must be 'sha256:' and 64 lowercase hex digits." }
+$image = if ($useImageId) { $ImageId } else { $script:ConfigBImage }
 $script:RunFull = Get-ConfigBFullPath $RunDir
 if (Test-Path -LiteralPath $script:RunFull) { throw "RunDir '$($script:RunFull)' already exists; use a new one." }
 # The run folder's parent chain must hold no reparse point, before anything is created (R3).
@@ -207,6 +213,10 @@ $gateProvenance = "test-only"
 $null = Assert-ConfigBGate -GatePath $gateFull   # throws unless 6b and 7b passed on the current code
 $info = Invoke-BoundedDocker @("info", "--format", "{{.ServerVersion}}")
 if ($info.ExitCode -ne 0) { throw "Docker does not answer ($(Get-ExitText $info)). Nothing was created." }
+if ($useImageId) {
+  $img = Invoke-BoundedDocker @("image", "inspect", "-f", "{{.Id}}", $ImageId)
+  if ($img.ExitCode -ne 0 -or $img.Out.Trim() -cne $ImageId) { throw "No local image with ID $ImageId ($(Get-ExitText $img)). Nothing was created." }
+}
 $same = Invoke-BoundedDocker @("inspect", $Name)
 if ($same.ExitCode -eq 0) { throw "A container named '$Name' already exists; refusing to touch it." }
 if ($null -eq $same.ExitCode) { throw "Could not check the container name ($(Get-ExitText $same)). Nothing was created." }
@@ -221,6 +231,7 @@ $scResult = Join-Path $script:RunFull "self-check.json"
 $script:Record = [ordered]@{
   name = $Name; budget_seconds = $BudgetSeconds; budget_source = $BudgetSource; grace_seconds = $script:ConfigBGraceSeconds
   approved_commit = $ApprovedCommit; allowed_folder = $AllowedFolder; gate = $gateFull; gate_provenance = $gateProvenance
+  image_ref = $image; image_id = $null
   level = 2; config = "B"; started_utc = (Get-ConfigBNowUtc).ToString("o"); outcome = $null
   run_label = $null; container_id = $null; unverified_container_ids = @(); cleanup = $null; steps = @()
 }
@@ -247,7 +258,7 @@ try {
   New-Item -ItemType Directory -Path $out -ErrorAction Stop | Out-Null
 
   # ── 4. Held container. The run's own report of an ID is only a candidate. ──
-  $runArgs = New-ConfigBRunArgs -Name $Name -WorkspaceDir $snap -OutDir $out
+  $runArgs = New-ConfigBRunArgs -Name $Name -WorkspaceDir $snap -OutDir $out -Image $image
   $runArgs = @("run", "--label", "multiagents.config-b.run=$guid") + @($runArgs | Select-Object -Skip 1)
   # The label is on disk before the container can exist: it finds the container even if docker run never answers.
   $script:Record.run_label = "multiagents.config-b.run=$guid"
@@ -297,6 +308,12 @@ try {
     $script:Record.steps += "docker run reported $reported, not the verified $owned"
     $script:Record.outcome = "ownership_unverified"
     throw "docker run reported an ID that is not this run's container"
+  }
+  # The record names the image the container was created from, as docker reports it (MDE: fix and record by sha256).
+  $im = Invoke-BoundedDocker @("inspect", "-f", "{{.Image}}", $owned)
+  if ($im.ExitCode -eq 0 -and $im.Out.Trim() -cmatch '\Asha256:[0-9a-f]{64}\z') { $script:Record.image_id = $im.Out.Trim() }
+  if ($useImageId -and $script:Record.image_id -cne $ImageId) {
+    $script:Record.outcome = "image_mismatch"; throw "the container's image is not the requested one"
   }
   $st = Invoke-BoundedDocker @("inspect", "-f", "{{.State.StartedAt}}", $owned)
   $startedRaw = $st.Out.Trim()
