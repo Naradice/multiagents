@@ -21,11 +21,16 @@
   Modes that act on the workload only do so for the workload's own exec (its command line contains workload.log).
   Every container the tests start has the name prefix sandbox-cfgb-rev-<group>-. The foreign container is named <prefix>foreign.
   -Group runs one independent part. Groups can run at the same time, each with its own -WorkDir.
+    image-mismatch          the inspect of the created container's image reports another image (T-120)
+    image-inspect-fail      that inspect fails
+    pyver-fail              the in-container Python version query fails
+    pyver-hang              that query never answers
+  The two queries that -ImageId adds are also logged to <RunDir>.queries, whatever the mode.
 #>
 param(
   [Parameter(Mandatory)][string]$GatePath,
   [Parameter(Mandatory)][string]$WorkDir,
-  [ValidateSet('all', 'gate', 'run', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check')][string]$Group = 'all'
+  [ValidateSet('all', 'gate', 'image', 'run', 'watcher', 'owner', 'hang-run', 'hang-exec', 'hang-check')][string]$Group = 'all'
 )
 $ErrorActionPreference = "Stop"
 $here = $PSScriptRoot
@@ -78,6 +83,15 @@ if ((`$mode -eq 'run-fail' -or `$mode -eq 'run-fail-ps-fail') -and `$cmd -eq 'ru
 if (`$mode -eq 'run-fail-ps-fail' -and `$cmd -eq 'ps') { exit 1 }
 if (`$mode -eq 'run-foreign-id' -and `$cmd -eq 'run') { `$null = & `$real @args 2>&1; Write-Output `$env:CFGB_FOREIGN_ID; exit 0 }
 if (`$mode -eq 'inspect-fail' -and `$cmd -eq 'inspect') { exit 1 }
+if (`$env:CFGB_SHIM_RUNDIR -and (`$cmd -eq 'inspect' -or `$cmd -eq 'exec') -and (`$args -join ' ') -match 'python_version|\{\{\.Image\}\}') {
+  Add-Content -LiteralPath (`$env:CFGB_SHIM_RUNDIR + '.queries') -Value (`$args -join ' ')
+}
+if (`$mode -eq 'pyver-hang' -and `$cmd -eq 'exec' -and (`$args -join ' ') -match 'python_version') { Start-Sleep -Seconds 3600 }
+if (`$mode -like 'image-*' -and `$cmd -eq 'inspect' -and (`$args -join ' ') -match '\{\{\.Image\}\}') {
+  if (`$mode -eq 'image-mismatch') { Write-Output ('sha256:' + ('0' * 64)); exit 0 }
+  exit 1
+}
+if (`$mode -eq 'pyver-fail' -and `$cmd -eq 'exec' -and (`$args -join ' ') -match 'python_version') { exit 1 }
 if (`$mode -eq 'hang-info' -and `$cmd -eq 'info') { Start-Sleep -Seconds 3600 }
 if (`$mode -like 'hang-run*' -and `$cmd -eq 'run') { `$null = & `$real @args 2>&1; Start-Sleep -Seconds 3600 }
 if (`$mode -eq 'hang-run-ps' -and `$cmd -eq 'ps') { Start-Sleep -Seconds 3600 }
@@ -420,6 +434,71 @@ Add-Result "R5" ($r.Code -ne 0 -and $r.Text -match 'RUN RECORD NOT WRITTEN' -and
   "record write failure -> exit $($r.Code), stated on stderr, container removed"
 attrib -r (Join-Path $run "run.json") 2>$null
 Stop-RecordedWatchers $run
+}
+
+if (Test-Group 'image') {
+# ── T-120 item 9: the image is taken by ID and recorded. -ImageId here is the local ID of sandbox-base:local. ──
+$baseId = (& $realDocker image inspect -f '{{.Id}}' sandbox-base:local | Out-String).Trim()
+$run = Get-RunFolder "image-id"
+$r = Invoke-Launch -Name "${prefix}id" -RunDir $run -Workload "echo done" -Extra @("-ImageId", $baseId)
+$rec = Read-Record $run
+Add-Result "IM1" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and $rec.image_ref -ceq $baseId -and $rec.image_id -ceq $baseId) `
+  "run by image ID: outcome=$($rec.outcome), recorded image_id matches=$($rec.image_id -ceq $baseId)"
+
+$bad = @(); $n = 0
+foreach ($v in @("sandbox-base:local", $baseId.ToUpperInvariant(), ("sha256:" + ("0" * 64)))) {
+  $run = Get-RunFolder "image-bad-$((++$n))"
+  $r = Invoke-Launch -Name "${prefix}ib" -RunDir $run -Workload "echo x" -Extra @("-ImageId", $v)
+  if ($r.Code -eq 0 -or (Test-Path $run)) { $bad += $v }
+}
+Add-Result "IM2" ($bad.Count -eq 0) "a tag, a malformed ID and an unknown ID are refused before anything is created $($bad -join ' ')"
+$run = Get-RunFolder "image-id"
+Add-Result "IM3" ((Read-Record $run).python_version -cmatch '\A3\.[0-9]+\.[0-9]+\z') "the in-container CPython version is recorded: $((Read-Record $run).python_version)"
+
+# A failure after the container exists: the workload is never started, the owned container is removed, not ok.
+foreach ($case in @(
+    @{ Id = "IM4"; Mode = "image-mismatch"; Outcome = "image_mismatch" },
+    @{ Id = "IM5"; Mode = "image-inspect-fail"; Outcome = "image_mismatch" },
+    @{ Id = "IM6"; Mode = "pyver-fail"; Outcome = "python_version_unavailable" })) {
+  $run = Get-RunFolder $case.Id; $name = "${prefix}$($case.Id.ToLowerInvariant())"
+  $r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode $case.Mode -Extra @("-ImageId", $baseId)
+  $rec = Read-Record $run
+  $started = (Test-Path (Join-Path $run "workload-exec.out.log")) -or (Test-Path (Join-Path $run "out\workload.log"))
+  Add-Result $case.Id ($r.Code -ne 0 -and $rec.outcome -ceq $case.Outcome -and -not $started -and $rec.teardown_confirmed -eq $true -and ($null -eq (Get-ContainerState $name))) `
+    "$($case.Mode): outcome=$($rec.outcome), workload started=$started, container removed=$($null -eq (Get-ContainerState $name)), exit $($r.Code)"
+  Stop-RecordedWatchers $run
+}
+
+# Without -ImageId neither query is made at all (the log is empty), so a hanging one cannot cost the run anything.
+# The -ImageId run of IM1 is the control: the same log holds both queries.
+$q = @(Get-Content -LiteralPath ((Get-RunFolder "image-id") + ".queries") -ErrorAction SilentlyContinue)
+$run = Get-RunFolder "default-noquery"
+$r = Invoke-Launch -Name "${prefix}d1" -RunDir $run -Workload "echo done" -Mode "pyver-hang"
+$rec = Read-Record $run
+Add-Result "IM7" ($r.Code -eq 0 -and $rec.outcome -ceq "ok" -and -not (Test-Path ($run + ".queries")) -and $null -eq $rec.image_id -and $null -eq $rec.python_version -and
+    @($q -match 'python_version').Count -eq 1 -and @($q -match '\.Image').Count -eq 1) `
+  "default image: outcome=$($rec.outcome), extra queries made=$(Test-Path ($run + '.queries')); -ImageId control made $($q.Count)"
+
+# With -ImageId a query that never answers is bounded: no workload, container removed, not ok.
+$run = Get-RunFolder "pyver-hang"; $name = "${prefix}ph"
+$r = Invoke-Launch -Name $name -RunDir $run -Workload "echo done" -Mode "pyver-hang" -Extra @("-ImageId", $baseId)
+$rec = Read-Record $run
+$started = (Test-Path (Join-Path $run "workload-exec.out.log")) -or (Test-Path (Join-Path $run "out\workload.log"))
+Add-Result "IM9" ($r.Code -ne 0 -and $rec.outcome -ceq "python_version_unavailable" -and -not $started -and $rec.teardown_confirmed -eq $true -and ($null -eq (Get-ContainerState $name)) -and $r.Seconds -lt 200) `
+  "version query hangs: outcome=$($rec.outcome), workload started=$started, $([int]$r.Seconds) s"
+Stop-RecordedWatchers $run
+
+# An explicit -ImageId does not get past the gate: missing, or not passed, is refused with nothing created.
+$badGate = Join-Path $work "gate-failed.json"
+$g = Get-Content -LiteralPath $GatePath -Raw | ConvertFrom-Json; $g.accept_6b.passed = "true"
+$g | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $badGate -Encoding UTF8
+$bad = @(); $n = 0
+foreach ($gp in @((Join-Path $work "no-such-gate.json"), $badGate)) {
+  $run = Get-RunFolder "image-gate-$((++$n))"
+  $r = Invoke-Launch -Name "${prefix}ig" -RunDir $run -Workload "echo x" -Gate $gp -Extra @("-ImageId", $baseId)
+  if ($r.Code -eq 0 -or (Test-Path $run) -or $r.Text -notmatch 'config B refused') { $bad += "$n exit=$($r.Code)" }
+}
+Add-Result "IM8" ($bad.Count -eq 0) "-ImageId with a missing or invalid gate is refused, nothing created $($bad -join '; ')"
 }
 
 # ── Cleanup: the foreign container is removed by the test itself; test containers must all be gone ──
