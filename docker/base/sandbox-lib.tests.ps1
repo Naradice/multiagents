@@ -103,6 +103,66 @@ try {
     New-Item -ItemType Junction -Path (Join-Path $pj "link") -Target $ws | Out-Null
     Assert-Throws { ConvertTo-PrevRunMounts @("j=$pj") } "junction or symbolic link"
   } }
+  # Production shape: D:\Data is a volume mount point and -OutRoot is below it. A real mount point is not made
+  # here (removing the temp folder could reach a whole volume): a junction stands in, and only the answer
+  # "is this a volume mount point" is replaced.
+  if ($IsWindows) {
+    $disk = Join-Path $tmp "disk"; $mnt = Join-Path $tmp "mnt"; $root = Join-Path $mnt "_out\study"
+    $diskRun = Join-Path $disk "_out\study\20261230-1200_a"
+    New-Item -ItemType Directory -Path $diskRun -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $diskRun "RUN.md") -Value "# RUN"
+    New-Item -ItemType Junction -Path $mnt -Target $disk | Out-Null
+    $run = Join-Path $root "20261230-1200_a"
+    $refused = "junction or symbolic link"
+    Check "prev run: a volume mount point above -OutRoot is let through, and only there" {
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$run") $root } $refused                    # a plain junction above the root
+      function Test-VolumeMountPoint([string]$Folder) { return $Folder -ieq $mnt }
+      $p = ConvertTo-PrevRunMounts @("prev=$run") $root
+      Assert-True ($p.Count -eq 1 -and $p[0].Path -eq (Get-NormalizedPath $run)) "let through"
+      $null = ConvertTo-PrevRunMounts @("prev=$run") (Join-Path $root "x\..")                    # '..' in -OutRoot is resolved
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$run") } $refused                           # no root
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$run") $mnt } $refused                      # the mount point is the root itself
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$run") $tmp } $refused                      # the mount point is below the root
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$run") $run } $refused                      # the run folder is the root
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$run") (Join-Path $mnt "_out\stud") } $refused   # not under the root (same start of the name)
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$run") (Join-Path $mnt "_out\other") } $refused  # not under the root
+    }
+    Check "prev run: with a mount point above -OutRoot, every other link is still refused" {
+      function Test-VolumeMountPoint([string]$Folder) { return $Folder -ieq $mnt }
+      New-Item -ItemType Junction -Path (Join-Path $disk "_link") -Target (Join-Path $disk "_out") | Out-Null
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$(Join-Path $mnt '_link\study\20261230-1200_a')") (Join-Path $mnt "_link\study") } $refused   # another link above the root
+      New-Item -ItemType Junction -Path (Join-Path $disk "_out\link") -Target (Join-Path $disk "_out\study") | Out-Null
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$(Join-Path $mnt '_out\link\20261230-1200_a')") (Join-Path $mnt "_out\link") } $refused        # the root is a link
+      New-Item -ItemType Junction -Path (Join-Path $disk "_out\study\b") -Target $diskRun | Out-Null
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$(Join-Path $root 'b')") $root } $refused                                                        # the run folder is a link
+      New-Item -ItemType Junction -Path (Join-Path $diskRun "inner") -Target $ws | Out-Null
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$run") $root } $refused                                                                          # a link inside the run folder
+      function Test-VolumeMountPoint([string]$Folder) { return $true }
+      Assert-Throws { ConvertTo-PrevRunMounts @("prev=$run") $root } $refused                                                                          # even if it were a mount point
+    }
+    Check "data: no exception for a mount point above a dataset" {
+      function Test-VolumeMountPoint([string]$Folder) { return $true }
+      Assert-Throws { Assert-NoReparsePoint $run } $refused
+    }
+    Check "volume mount point: Windows' own answer" {
+      foreach ($no in "", "x", "C:", "C:\", $tmp, $disk, $mnt, (Join-Path $tmp "nope")) { Assert-True (-not (Test-VolumeMountPoint $no)) "'$no' is not a mount point" }
+      # The mount points this computer already has (only looked at; none on most computers; mountvol lists the folders too).
+      $real = @(mountvol.exe | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\A[A-Za-z]:\\.+\\\z' } | ForEach-Object { $_.TrimEnd('\') } |
+        Where-Object { (Get-Item -LiteralPath $_ -Force -ErrorAction SilentlyContinue).Attributes -band [System.IO.FileAttributes]::ReparsePoint })
+      foreach ($m in $real) { Assert-True (Test-VolumeMountPoint $m) "'$m' is a mount point" }
+      # Junctions to a drive root and to those mount points. Each link itself is removed at once, before the temp folder is.
+      foreach ($t in @("$($env:SystemDrive)\") + $real) {
+        $j = Join-Path $tmp ("to-" + [guid]::NewGuid().ToString("N")); New-Item -ItemType Junction -Path $j -Target $t | Out-Null
+        try { Assert-True (-not (Test-VolumeMountPoint $j)) "a junction to '$t' is not a mount point" } finally { [System.IO.Directory]::Delete($j, $false) }
+      }
+      Write-Host "     (mount points on this computer: $($real.Count))"
+    }
+  }
+  Check "both launchers pass -OutRoot to the previous-run check" {
+    foreach ($f in (Join-Path $PSScriptRoot "run.ps1"), (Join-Path (Split-Path -Parent $PSScriptRoot) "sandbox.ps1")) {
+      Assert-True ((Get-Content -LiteralPath $f -Raw) -match '(?m)^\$prevRuns = ConvertTo-PrevRunMounts \$PrevRun \$OutRoot\r?$') $f
+    }
+  }
   Check "override: earlier runs at /in/<name> read-only" {
     $p = ConvertTo-PrevRunMounts @("prep=$prev")
     $r = New-MountOverride -Service "base" -Path (Join-Path $tmp "in.yml") -OutDir (Join-Path $runs "y") -PrevRuns $p
