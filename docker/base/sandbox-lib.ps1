@@ -111,12 +111,47 @@ function Get-DatasetIdentity([string]$Path) {
   return [pscustomobject]@{ Dataset = $dataset; Version = $version }
 }
 
+# Is this folder the place where a whole volume is mounted (as D:\Data can be)? Windows itself is asked: the
+# call answers with the volume's name only for a volume mount point, and fails for a plain folder and for a
+# junction to a folder, to another mount point or to a drive root. A junction and a mount point have the same
+# reparse tag, so the tag cannot tell them apart. Any failure = no.
+function Test-VolumeMountPoint([string]$Folder) {
+  if ($Folder -notmatch '\A[A-Za-z]:\\[^\\]') { return $false }   # a full path below a drive root only
+  try {
+    if (-not ('SandboxBase.VolumeMount' -as [type])) {
+      Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+using System.Text;
+namespace SandboxBase {
+  public static class VolumeMount {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool GetVolumeNameForVolumeMountPointW(string mountPoint, StringBuilder volumeName, uint length);
+    public static string Get(string folder) {
+      var b = new StringBuilder(64);
+      return GetVolumeNameForVolumeMountPointW(folder.TrimEnd('\\') + "\\", b, 64) ? b.ToString() : null;
+    }
+  }
+}
+'@
+    }
+    return [SandboxBase.VolumeMount]::Get($Folder) -cmatch '\A\\\\\?\\Volume\{[0-9A-Fa-f-]{36}\}\\\z'
+  } catch { return $false }
+}
+
 # A junction or symlink could point the mount (or a file in it) somewhere the checks never read.
-function Assert-NoReparsePoint([string]$Dir) {
+# -MountsAbove <root> (only -PrevRun, with the launcher's -OutRoot): when $Dir is under <root>, a folder
+# strictly above <root> may be a volume mount point. <root> is what the caller of the launcher chose; a
+# container writes only into a run folder below it, so it cannot make or change what is above. <root> itself,
+# everything below it, and every other link above it are refused as before; so is everything when $Dir is not
+# under <root>.
+function Assert-NoReparsePoint([string]$Dir, [string]$MountsAbove) {
   $p = Get-NormalizedPath $Dir
+  $top = if ($MountsAbove) { Get-NormalizedPath $MountsAbove } else { "" }
+  if ($top -and ($p -ieq $top -or -not (Test-PathInside $p $top))) { $top = "" }
   while ($p -and $p -notmatch '^[A-Za-z]:$') {
     $item = Get-Item -LiteralPath $p -Force
-    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and
+        -not ($top -and $p -ine $top -and (Test-PathInside $top $p) -and (Test-VolumeMountPoint $p))) {
       throw "Refusing '$Dir': '$p' is a junction or symbolic link. Declare the real folder."
     }
     $p = Split-Path -Parent $p
@@ -403,8 +438,9 @@ function New-RunOutDir([string]$OutRoot, [string]$RunId, [string]$Workspace, [ob
 # Parses -PrevRun entries "name=<run folder>" into [pscustomobject]@{Name; Path}. Each earlier run's
 # output folder is mounted read-only at /in/<name>, so a later step (e.g. a review team after an
 # LLM-free compute run) reads what the earlier one wrote but can never change it. Only a finished
-# run folder (it has RUN.md) without junctions or symbolic links is accepted.
-function ConvertTo-PrevRunMounts([string[]]$PrevRun) {
+# run folder (it has RUN.md) without junctions or symbolic links is accepted. $OutRoot is the launcher's
+# -OutRoot: for a run folder under it, a volume mount point above it is not a link (Assert-NoReparsePoint).
+function ConvertTo-PrevRunMounts([string[]]$PrevRun, [string]$OutRoot) {
   $mounts = @()
   $seen = @{}
   foreach ($entry in @($PrevRun | Where-Object { $_ })) {
@@ -422,7 +458,7 @@ function ConvertTo-PrevRunMounts([string[]]$PrevRun) {
     if (-not (Test-Path -LiteralPath (Join-Path $path "RUN.md") -PathType Leaf)) {
       throw "Refusing -PrevRun '$name': '$path' has no RUN.md (not a finished run folder)."
     }
-    Assert-NoReparsePoint $path
+    Assert-NoReparsePoint $path -MountsAbove $OutRoot
     $mounts += [pscustomobject]@{ Name = $name; Path = $path }
   }
   return , $mounts

@@ -93,7 +93,7 @@ if ($Cli -eq "none" -and -not $Shell) {
   throw "-Command is only for -Cli none (an LLM-free run)."
 }
 $dataMounts = ConvertTo-DataMounts $Data
-$prevRuns = ConvertTo-PrevRunMounts $PrevRun
+$prevRuns = ConvertTo-PrevRunMounts $PrevRun $OutRoot
 Assert-PrevRunPlacement -PrevRuns $prevRuns -Workspace $ws -DataMounts $dataMounts
 $policy = $null
 $inputs = @()

@@ -83,6 +83,7 @@ datasets:
 - コマンドは環境変数で渡し、`timeout`（`-TimeoutMinutes`）の下で `bash -c` で動かします。出力は `/out/command.log`、コマンドは `/out/COMMAND.txt` と `RUN.md` に残ります。終了コードはコマンドのもの（124 は時間切れ）。
 - `RUN.md` に、終わった後のコンテナの中の CLI のプロセスの有無を書きます。
 - `-PrevRun` のフォルダは、`RUN.md` がある（終わった実行の）フォルダだけ。junction・symlink、作業先・データ・新しい出力フォルダと重なるものは拒否します。
+  - 例外は1つ：フォルダが `-OutRoot` の下にあるとき、`-OutRoot` **より上** の **ボリュームのマウント点**（例：別のボリュームを載せた `D:\Data`）は通します。`-OutRoot` そのもの、その下、`-OutRoot` より上の普通の junction・symlink は拒否します。`-Data` には、この例外はありません。
 
 ## プロファイル②で `/data`・`/out` を使う（`sandbox.ps1`）
 

@@ -93,7 +93,7 @@ $resolved = Resolve-MountDir $ProjectDir "-ProjectDir" -AllowBroad:$AllowBroadMo
 $dataMounts = ConvertTo-DataMounts $Data
 if ($dataMounts.Count -gt 0 -and -not $OutRoot) { throw "-Data needs -OutRoot (stage 2 mounts /data and /out together)." }
 if ($TeamSpec -and -not $OutRoot) { throw "-TeamSpec needs -OutRoot: the team's logs and RUN.md go to the run's /out." }
-$prevRuns = ConvertTo-PrevRunMounts $PrevRun
+$prevRuns = ConvertTo-PrevRunMounts $PrevRun $OutRoot
 if ($prevRuns.Count -gt 0 -and -not $OutRoot) { throw "-PrevRun needs -OutRoot (stage 2)." }
 Assert-PrevRunPlacement -PrevRuns $prevRuns -Workspace $resolved -DataMounts $dataMounts
 # Same input checks as profile 1, before anything is created or mounted (data rules S7 4.1).
